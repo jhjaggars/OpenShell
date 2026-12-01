@@ -110,7 +110,7 @@ sandbox**. `supervisor_topology = "gateway"` is rejected for this runtime.
 | `build-guest-image.sh` | Builds the `openshell/sandbox-vm:dev` containerDisk (Alpine rootfs + static musl `openshell-sandbox` + guest init + kernel, repacked initramfs, KubeVirt's `container-disk` helper). |
 | `guest-init.sh` | Guest PID-1 init (baked into the image): network setup, bootstrap staging, workspace mount, then the boundary as a child in the payload's guest mode, and poweroff when it exits. |
 | `initramfs-init.sh` | Boot-stage initramfs init: mounts the read-only containerDisk root, stacks the writable tmpfs overlay, bind-pins the guest init + boundary binary from the image, and switch_roots. |
-| `idmap-mount.c` | Static-musl helper that idmaps the virtiofs workspace mount to the workload id (virtiofsd runs as the launcher's fsGroup and cannot switch credentials to the guest workload identity). Required for `/sandbox` to be writable by the workload; the workload id is 10001 in the capability-free mode and 0 for an outside-only workload. |
+| `idmap-mount.c` | Static-musl helper that idmaps the virtiofs workspace mount to the workload uid/gid, because virtiofsd runs as the launcher's fsGroup and cannot act as an arbitrary guest uid. Required for `/sandbox` to be writable by an unprivileged workload; a root workload is not idmapped, since virtiofsd already performs its requests as the fsGroup. |
 | `demo.sh` | Starts a host gateway (TLS) against the local cluster and registers it as the CLI's mTLS gateway; `--demo` then runs `run-demo.sh` against it. Without `--demo` it holds the gateway in the foreground for hand-driven CLI runs. |
 | `run-demo.sh` | The full acceptance run (10 steps, no failure tolerance): create → Ready, fence check, exec, env scrub, L4/L7 policy, direct-egress block, stop/start with stable VM/fence UIDs (a rotated and re-claimed supervisor Pod UID), fence drift verification, main-process exit → Error, delete with zero leftovers. |
 | `demo-policy.yaml` | The acceptance policy: one raw-TCP allowance, L4 denial, and L7 HTTPS GET-allow/POST-deny. |
@@ -309,7 +309,7 @@ both modes, because the driver carries the mode in the bootstrap payload's
 | In-guest enforcement | capability drop, `no_new_privs`, Landlock, child seccomp, mediated network broker | none — skipped rather than faked |
 | Supervisor trust class | trusted boundary | untrusted guest |
 | Policies that hold | network by the supervisor, filesystem by Landlock, binary and process rules by the seccomp broker | network only, while traffic goes through the relay |
-| `/sandbox` | idmapped to 10001 | idmapped to 0 (root acts as the on-disk fsGroup) |
+| `/sandbox` | idmapped to 10001 | shared as-is: virtiofsd performs guest root's requests as the launcher's fsGroup |
 
 An outside-only guest is refused rather than silently weakened: the supervisor
 skips image policy discovery, refuses provider files and environment, builds
@@ -319,15 +319,14 @@ sections. `demo-policy-outside-only.yaml` is the matching network-only policy;
 `demo-policy.yaml`'s `binaries` lists are meaningless for a root workload and
 are rejected.
 
-To run the lane against the root mode, set the driver config in the gateway
-config that `demo.sh` writes:
+To run the lane against the root mode, set the driver config with
+`OPENSHELL_KUBEVIRT_GUEST_MODE=outside-only`, which `demo.sh` renders into the
+gateway config it writes (`guest_mode` is unset — the driver default — when the
+variable is empty):
 
-```toml
-[openshell.drivers.kubernetes.kubevirt]
-guest_mode = "outside-only"
+```shell
+OPENSHELL_KUBEVIRT_GUEST_MODE=outside-only e2e/kubevirt/demo.sh   # then drive the CLI
 ```
-
-then:
 
 ```shell
 # create, exec as uid 0, prove the root overlay and the fence

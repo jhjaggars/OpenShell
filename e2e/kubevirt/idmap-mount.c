@@ -6,11 +6,10 @@
 // as <fs_id> appear owned by <user_id>, and processes running as <user_id>
 // create files stored as <fs_id>.
 //
-// <user_id> is the workload's uid inside the guest: 10001 for the
-// capability-free mode, 0 for the outside-only (root) mode. A root workload
-// gets a single-entry map (the on-disk fsGroup translates to guest root);
-// every other workload also keeps root itself mapped, because an inode whose
-// owner is unmapped fails directory-permission checks on an idmapped mount.
+// <user_id> is the workload's uid inside the guest: 10001 in the
+// capability-free mode. A root workload is never idmapped — virtiofsd already
+// performs guest root's requests as the launcher's fsGroup — so a zero
+// <user_id> is refused rather than mapped.
 //
 // KubeVirt shares filesystem PVCs through virtiofsd, which runs as the
 // launcher pod's user (uid/gid 107 by default, runAsNonRoot, no
@@ -31,7 +30,6 @@
 //   cc -static -O2 -o idmap-mount idmap-mount.c
 //
 // Usage: idmap-mount <path> <fs_id> <user_id>   (exit 0 on success)
-//        <user_id> may be 0 for a root workload.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -94,19 +92,12 @@ static int write_proc_file(pid_t child, const char *file, const char *content) {
 
 static int write_map(pid_t child, const char *file, unsigned int inner,
                      unsigned int outer) {
+    // Two entries: the workload <-> fs mapping, plus an identity mapping
+    // for root. An inode whose owner is unmapped fails directory-permission
+    // checks entirely on idmapped mounts (the share root is root-owned), so
+    // root must stay mapped even though the workload never acts as it.
     char content[96];
-    if (outer == 0) {
-        // Root workload: guest root acts as the on-disk fsGroup, and the
-        // share appears owned by root. No identity entry: root is already
-        // the mapped id, so a second entry would map it twice.
-        snprintf(content, sizeof(content), "%u %u 1\n", inner, outer);
-    } else {
-        // Two entries: the workload <-> fs mapping, plus an identity mapping
-        // for root. An inode whose owner is unmapped fails directory-permission
-        // checks entirely on idmapped mounts (the share root is root-owned), so
-        // root must stay mapped even though the workload never acts as it.
-        snprintf(content, sizeof(content), "%u %u 1\n0 0 1\n", inner, outer);
-    }
+    snprintf(content, sizeof(content), "%u %u 1\n0 0 1\n", inner, outer);
     return write_proc_file(child, file, content);
 }
 
@@ -118,8 +109,8 @@ int main(int argc, char **argv) {
     const char *path = argv[1];
     unsigned int fs_id = (unsigned int)strtoul(argv[2], NULL, 10);
     unsigned int user_id = (unsigned int)strtoul(argv[3], NULL, 10);
-    if (fs_id == 0 || fs_id == user_id) {
-        fprintf(stderr, "%s: refusing a trivial mapping\n", argv[0]);
+    if (fs_id == 0 || user_id == 0 || fs_id == user_id) {
+        fprintf(stderr, "%s: refusing a trivial or root mapping\n", argv[0]);
         return 2;
     }
 

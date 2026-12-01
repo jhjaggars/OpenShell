@@ -33,6 +33,11 @@ GATEWAY_BIN="${CARGO_TARGET}/release/openshell-gateway"
 OPENSHELL_CLI="${CARGO_TARGET}/release/openshell"
 SANDBOX_NAMESPACE="kubevirt-sandboxes"
 GUEST_IMAGE="${OPENSHELL_KUBEVIRT_GUEST_IMAGE:-openshell/sandbox-vm:dev}"
+# The guest profile: unset keeps the driver default (capability-free), so a
+# plain run renders the same config it always has. "outside-only" runs the
+# workload as real guest root; the supervisor then treats the guest as
+# untrusted and refuses every policy section it cannot enforce.
+GUEST_MODE="${OPENSHELL_KUBEVIRT_GUEST_MODE:-}"
 
 RUN_DEMO=0
 case "${1:-}" in
@@ -99,6 +104,11 @@ client_tls_secret_name = "${SUPERVISOR_CA_SECRET}"
 FRAG
 )
 
+GUEST_MODE_KEY=""
+if [ -n "${GUEST_MODE}" ]; then
+    GUEST_MODE_KEY="guest_mode = \"${GUEST_MODE}\""
+fi
+
 CONFIG_PATH="${STATE_DIR}/gateway.toml"
 cat >"${CONFIG_PATH}" <<EOF
 # OpenShell gateway for the KubeVirt runtime mode (e2e/kubevirt/).
@@ -141,6 +151,7 @@ guest_image = "${GUEST_IMAGE}"
 guest_image_pull_policy = "IfNotPresent"
 cpu_cores = 1
 memory = "1Gi"
+${GUEST_MODE_KEY}
 EOF
 
 # Register the gateway for the CLI (mTLS: the supervisor Pods require

@@ -169,18 +169,22 @@ as_workload() {
 
 # Give the workspace to the workload identity.
 #
-# ONE piece for both modes (and for any later root workload): the virtio-fs
+# ONE piece for both modes (and for any later root workload). The virtio-fs
 # share arrives owned by the launcher fsGroup, because virtiofsd runs as that
-# uid, unprivileged, and cannot switch credentials to the guest workload uid.
-# The mount is idmapped so the on-disk fsGroup and the workload's uid/gid
-# translate into each other; then the share is seeded and adopted *as the
-# workload*, never as guest root, so nothing the workload cannot later read is
-# ever written.
+# uid, unprivileged, and cannot act as a guest uid it does not hold. What the
+# workload needs therefore depends only on its id:
 #
-# The workload id is the only thing the mode changes: 10001 (the image's
-# `sandbox` account) or 0 (real root). `idmap-mount` builds the matching map —
-# `share <-> workload` for a root workload, `share <-> workload` plus an
-# identity entry for root otherwise.
+# - A root workload needs nothing. virtiofsd performs guest root's requests as
+#   its own uid — the fsGroup — so root reads and writes the whole share and
+#   its new files land as the fsGroup, which is the ownership an idmap would
+#   have produced. Idmapping it instead translates root's credential before
+#   the request reaches virtiofsd, which then refuses it (EPERM).
+# - An unprivileged workload needs the idmap: its own uid is not one virtiofsd
+#   holds, so without the map every write EPERMs. The mount maps the on-disk
+#   fsGroup and the workload's uid/gid onto each other.
+#
+# In both cases the share is seeded and adopted *as the workload*, never as
+# guest root, so nothing the workload cannot later read is ever written.
 mount_workspace() {
     mkdir -p /sandbox
     # The workspace PVC arrives as a virtio-fs share (filesystem PVCs are not
@@ -192,23 +196,21 @@ mount_workspace() {
         return 0
     fi
     share_gid="$(stat -c %g /sandbox 2>/dev/null || echo 0)"
-    if [ -x /usr/local/bin/idmap-mount ] \
+    if [ "${WORKLOAD_ID}" = "0" ]; then
+        ts "workspace shared as guest root (on-disk owner is the launcher fsGroup ${share_gid})"
+    elif [ -x /usr/local/bin/idmap-mount ] \
         && [ "${share_gid}" != "0" ] && [ "${share_gid}" != "${WORKLOAD_ID}" ] \
         && /usr/local/bin/idmap-mount /sandbox "${share_gid}" "${WORKLOAD_ID}"; then
         ts "workspace idmapped (on-disk id ${share_gid} <-> workload ${WORKLOAD_ID})"
-        if [ ! -f /sandbox/.openshell-seeded ] && [ -d /sandbox-seed ]; then
-            as_workload 'cp -a /sandbox-seed/. /sandbox/ && touch /sandbox/.openshell-seeded' \
-                2>/dev/null || true
-        fi
-        # Adopt files left by a previous generation or the other mode
-        # (created as other ids).
-        as_workload "chown -R ${WORKLOAD_ID}:${WORKLOAD_ID} /sandbox" 2>/dev/null || true
     else
         ts "WARNING: workspace idmap unavailable; writes as the workload uid may fail"
-        if [ ! -f /sandbox/.openshell-seeded ] && [ -d /sandbox-seed ]; then
-            as_workload 'cp -a /sandbox-seed/. /sandbox/ && touch /sandbox/.openshell-seeded' \
-                2>/dev/null || true
-        fi
+    fi
+    if [ ! -f /sandbox/.openshell-seeded ] && [ -d /sandbox-seed ]; then
+        as_workload 'cp -a /sandbox-seed/. /sandbox/ && touch /sandbox/.openshell-seeded' \
+            2>/dev/null || true
+    fi
+    if [ "${WORKLOAD_ID}" != "0" ]; then
+        # Adopt files left by a previous generation or the other mode.
         as_workload "chown -R ${WORKLOAD_ID}:${WORKLOAD_ID} /sandbox" 2>/dev/null || true
     fi
     ts "workspace PVC mounted (virtio-fs)"

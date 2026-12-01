@@ -333,10 +333,11 @@ policy model are the same.
   `repo@sha256:` digest on the reconcile tick, so a tag move cannot change what
   a later start boots.
 - **Workspace.** A per-sandbox PVC is attached over virtio-fs at `/sandbox`.
-  The guest idmaps the share to the workload id — 10001, or 0 for an
-  outside-only workload — because virtiofsd runs as the launcher's fsGroup and
-  cannot switch to the guest workload identity. Seeding and adoption run as
-  the workload, never as guest root.
+  An unprivileged workload gets the share idmapped to its uid/gid, because
+  virtiofsd runs as the launcher's fsGroup and cannot act as an arbitrary
+  guest uid. A root workload needs no map: virtiofsd performs guest root's
+  requests as the fsGroup, so root reads and writes the whole share. Seeding
+  and adoption run as the workload in both modes, never as guest root.
 - **Acceptance lane.** `e2e/kubevirt/` is a manual lane: it needs a cluster
   with nested KVM, a KubeVirt install, and a purpose-built guest image, so
   nothing in CI or `e2e/rust` schedules it.
