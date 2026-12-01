@@ -540,6 +540,27 @@ impl OpaEngine {
         Self::from_proto_with_pid_and_binary_identity_required(proto, entrypoint_pid, true)
     }
 
+    /// Create OPA engine from a typed proto policy with an explicit
+    /// binary-identity requirement.
+    ///
+    /// An untrusted (root-workload) guest has no trustworthy executable
+    /// identity — the boundary that reports it runs under the workload's own
+    /// uid — so such a sandbox builds its engine with
+    /// `require_binary_identity = false`, making per-binary selectors
+    /// non-operative. The supervisor rejects a policy that authors them
+    /// rather than ignoring them silently.
+    pub fn from_proto_with_pid_and_binary_identity(
+        proto: &ProtoSandboxPolicy,
+        entrypoint_pid: u32,
+        require_binary_identity: bool,
+    ) -> Result<Self> {
+        Self::from_proto_with_pid_and_binary_identity_required(
+            proto,
+            entrypoint_pid,
+            require_binary_identity,
+        )
+    }
+
     fn from_proto_with_pid_and_binary_identity_required(
         proto: &ProtoSandboxPolicy,
         entrypoint_pid: u32,

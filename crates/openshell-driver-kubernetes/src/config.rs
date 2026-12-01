@@ -171,7 +171,7 @@ pub enum KubernetesRuntimeMode {
     #[default]
     Pod,
     /// Provision sandboxes as `kubevirt.io/v1` `VirtualMachine` objects
-    /// reconciled by the `KubeVirt` controller.
+    /// reconciled by the `KubeVirt` controller (proof of concept).
     #[serde(rename = "kubevirt", alias = "kube-virt")]
     KubeVirt,
 }
@@ -187,7 +187,7 @@ impl std::fmt::Display for KubernetesRuntimeMode {
 
 /// How the guest workload runs.
 ///
-/// `KubeVirt` runtime mode settings.
+/// `KubeVirt` runtime mode settings (proof of concept).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KubeVirtConfig {
@@ -207,6 +207,8 @@ pub struct KubeVirtConfig {
     /// Attach a per-sandbox PVC at `/sandbox` so the workspace survives
     /// stop/start (mirrors the pod path's PVC-backed workspace).
     pub workspace_pvc: bool,
+    /// Which identity the guest's workload runs as. See [`KubeVirtGuestMode`].
+    pub guest_mode: KubeVirtGuestMode,
 }
 
 impl Default for KubeVirtConfig {
@@ -217,6 +219,48 @@ impl Default for KubeVirtConfig {
             cpu_cores: 1,
             memory: "1Gi".to_string(),
             workspace_pvc: true,
+            guest_mode: KubeVirtGuestMode::default(),
+        }
+    }
+}
+
+/// Which identity a `KubeVirt` guest's workload runs as.
+///
+/// The mode is a property of the driver, not of one sandbox: the whole
+/// runtime runs one profile, because the trust model follows from the guest
+/// image and kernel the operator installed. The guest image is the same in
+/// both modes — the driver carries the mode in the bootstrap payload, and the
+/// guest init launches the matching boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KubeVirtGuestMode {
+    /// The workload is the guest image's unprivileged account
+    /// (10001:10001) and keeps the full in-guest posture: capability drop,
+    /// `no_new_privs`, Landlock, child seccomp, and the mediated network
+    /// broker, behind the per-sandbox egress fence.
+    #[default]
+    CapabilityFree,
+    /// The workload is real guest root with every capability, and nothing
+    /// inside the guest is a control: the fence, the supervisor's policy, and
+    /// the driver's checks are the whole boundary. In-guest enforcement is
+    /// skipped rather than faked, and every policy section that cannot hold
+    /// against root is refused at admission instead of silently ignored.
+    OutsideOnly,
+}
+
+impl KubeVirtGuestMode {
+    /// Whether this mode hands the workload real guest root.
+    #[must_use]
+    pub fn is_outside_only(self) -> bool {
+        matches!(self, Self::OutsideOnly)
+    }
+}
+
+impl std::fmt::Display for KubeVirtGuestMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapabilityFree => f.write_str("capability-free"),
+            Self::OutsideOnly => f.write_str("outside-only"),
         }
     }
 }
@@ -531,7 +575,7 @@ pub struct KubernetesComputeConfig {
     pub sandbox_gid: Option<u32>,
     /// Runtime substrate the driver provisions sandboxes on. Defaults to
     /// `pod` (Agent Sandbox CRs). `kubevirt` creates `KubeVirt`
-    /// `VirtualMachine` objects directly.
+    /// `VirtualMachine` objects directly (proof of concept).
     pub runtime: KubernetesRuntimeMode,
     /// `KubeVirt` settings, used only when `runtime = "kubevirt"`.
     pub kubevirt: KubeVirtConfig,
@@ -757,7 +801,7 @@ impl KubernetesComputeConfig {
         )
     }
 
-    /// Validate the `KubeVirt` runtime mode configuration.
+    /// Validate the `KubeVirt` runtime mode configuration (`PoC` constraints).
     ///
     /// The `KubeVirt` runtime supports one supervisor topology: a dedicated
     /// supervisor Pod per sandbox, which is what an unset
@@ -765,10 +809,13 @@ impl KubernetesComputeConfig {
     /// refused: it has never run against a `KubeVirt` guest, and the mode is
     /// not a place to start.
     ///
-    /// `grpc_endpoint` is therefore required — the dedicated supervisor Pod
-    /// must reach the gateway, exactly as the pod path's supervisor Pods do.
-    /// Any scheme is accepted: a dedicated supervisor carries client TLS
-    /// material, so an `https://` endpoint is as valid as an `http://` one.
+    /// `grpc_endpoint` is required for the dedicated topology — its
+    /// supervisor Pod must reach the gateway, exactly as the pod path's
+    /// supervisor Pods do — but not for the shared topology, whose guest
+    /// never learns the gateway endpoint (the boundary resolves the shared
+    /// supervisor's Service through the API). Any scheme is accepted: a
+    /// dedicated supervisor carries client TLS material, so an `https://`
+    /// endpoint (the TLS demo's shape) is as valid as an `http://` one.
     pub fn validate_kubevirt_config(&self) -> Result<(), String> {
         if self.runtime != KubernetesRuntimeMode::KubeVirt {
             return Ok(());
@@ -803,9 +850,10 @@ impl KubernetesComputeConfig {
                 self.workspace_mode
             ));
         }
-        // One supervisor per sandbox: the gateway-shared supervisor has
-        // never run against a KubeVirt guest, and only the dedicated Pod has
-        // ever been exercised end to end.
+        // Every KubeVirt guest runs its workload as root and its boundary
+        // is untrusted, so the dedicated supervisor is required: a shared
+        // supervisor would let a parser bug reached by a hostile root guest
+        // cross tenants.
         if self.supervisor_topology.is_some() {
             return Err(
                 "kubevirt runtime requires the dedicated supervisor topology \

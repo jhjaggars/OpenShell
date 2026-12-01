@@ -299,6 +299,19 @@ policy model are the same.
   `no_new_privs`, Landlock, and child seccomp, behind a per-sandbox egress
   fence. The workload identity is `KUBEVIRT_WORKLOAD_UID`/`KUBEVIRT_WORKLOAD_GID`
   (10001:10001), which the guest image provisions as its `sandbox` account.
+- **Two guest modes, one image.** `kubevirt.guest_mode` selects who the workload
+  is. `capability-free` (the default) is the posture above.
+  `outside-only` runs the workload as real guest root with every capability and
+  no in-guest enforcement, so every control is outside the guest: the same
+  fence, the same supervisor, the same dedicated supervisor Pod. The driver
+  renders the mode into the payload, the guest init branches on it, and the
+  supervisor reads the mode from the trusted launch descriptor's
+  `kubevirt.workload_mode` claim to treat the guest as untrusted: it skips
+  image policy discovery, refuses provider files and environment, builds the
+  engine with `require_binary_identity` off, and rejects every policy section a
+  root workload cannot enforce (filesystem, Landlock, process identity,
+  per-binary selectors, Cedar). `outside-only` is a fork-only opt-in and never
+  the default.
 - **One supervisor per sandbox.** A dedicated supervisor Pod per sandbox,
   reusing the pod path's supervisor Pod, boundary Service, bootstrap Secret,
   and control-policy renderers with `VirtualMachine` owner references.
@@ -320,8 +333,10 @@ policy model are the same.
   `repo@sha256:` digest on the reconcile tick, so a tag move cannot change what
   a later start boots.
 - **Workspace.** A per-sandbox PVC is attached over virtio-fs at `/sandbox`.
-  The guest idmaps the share to the workload uid because virtiofsd runs as the
-  launcher's fsGroup and cannot switch to the guest workload identity.
+  The guest idmaps the share to the workload id — 10001, or 0 for an
+  outside-only workload — because virtiofsd runs as the launcher's fsGroup and
+  cannot switch to the guest workload identity. Seeding and adoption run as
+  the workload, never as guest root.
 - **Acceptance lane.** `e2e/kubevirt/` is a manual lane: it needs a cluster
   with nested KVM, a KubeVirt install, and a purpose-built guest image, so
   nothing in CI or `e2e/rust` schedules it.

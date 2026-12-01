@@ -770,8 +770,9 @@ impl KubernetesComputeDriver {
             .map_err(KubernetesDriverError::from_kube)?;
 
             // The bootstrap Secret's userData carries the boundary
-            // bootstrap (base64 artifacts + workload identity), rendered
-            // against the fence evidence and the VM's real UID.
+            // bootstrap (base64 artifacts, workload identity, and the guest
+            // mode the init launches in), rendered against the fence
+            // evidence and the VM's real UID.
             crate::kubevirt_boundary::render_kubevirt_bootstrap(
                 generation.launch_authentication,
                 &sandbox.id,
@@ -782,6 +783,7 @@ impl KubernetesComputeDriver {
                 &fence_rv,
                 fence_spec,
                 &supervisor,
+                self.config.kubevirt.guest_mode,
             )
             .map_err(KubernetesDriverError::Precondition)?
         };

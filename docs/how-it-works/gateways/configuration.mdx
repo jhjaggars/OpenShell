@@ -1762,12 +1762,23 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # are rejected — use the pod runtime for GPU workloads.
 # workspace_pvc attaches a per-sandbox PVC at /sandbox (virtio-fs),
 # surviving stop/start.
+# guest_mode selects who the guest's workload is. "capability-free" (the
+# default) runs the guest image's unprivileged account with the full
+# in-guest posture. "outside-only" runs the workload as real guest root with
+# no in-guest enforcement, leaving the per-sandbox fence and the supervisor's
+# policy as the whole boundary; the supervisor then treats the guest as
+# untrusted and refuses provider files and environment, image policy
+# discovery, and every policy section it cannot enforce against root
+# (filesystem, Landlock, process identity, per-binary selectors). The guest
+# image is the same in both modes; the driver carries the mode in the
+# bootstrap payload.
 # [openshell.drivers.kubernetes.kubevirt]
 # guest_image              = "openshell/sandbox-vm:dev"
 # guest_image_pull_policy  = "IfNotPresent"
 # cpu_cores                = 1
 # memory                   = "1Gi"
 # workspace_pvc            = true
+# guest_mode               = "capability-free"
 
 [openshell.drivers.kubernetes.managed_ssh_ingress]
 enabled = true

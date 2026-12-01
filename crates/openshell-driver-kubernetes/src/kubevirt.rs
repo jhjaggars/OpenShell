@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `KubeVirt` runtime mode.
+//! `KubeVirt` runtime mode (proof of concept).
 //!
 //! When `[openshell.drivers.kubernetes] runtime = "kubevirt"` is configured,
 //! the driver provisions sandboxes as `kubevirt.io/v1` `VirtualMachine`
@@ -29,9 +29,10 @@
 //!   dedicated supervisor Pod with its per-sandbox Service when the
 //!   dedicated topology is configured.
 //!
-//! What the mode does not support: GPU, operator workspace mode,
-//! live-migration/VMI-replacement semantics, and arbitrary OCI sandbox
-//! images as VM disks (the guest image is a purpose-built containerDisk).
+//! What the `PoC` deliberately skips: GPU, managed/operator workspace modes,
+//! mTLS to the gateway, live-migration/VMI-replacement semantics, and
+//! arbitrary OCI sandbox images as VM disks (the guest image is a
+//! purpose-built containerDisk).
 
 use std::collections::BTreeMap;
 
@@ -68,6 +69,13 @@ const KUBEVIRT_GUEST_KERNEL_PATH: &str = "/boot/vmlinuz-virt";
 const KUBEVIRT_GUEST_INITRD_PATH: &str = "/boot/initramfs-virt";
 const KUBEVIRT_KERNEL_ARGS: &str =
     "console=ttyS0 root=/dev/vda rw rootfstype=ext4 modules=ext4 init=/opt/openshell/init";
+
+/// The workload identity a capability-free `KubeVirt` guest's boundary runs
+/// as. The guest image provisions the matching `sandbox` account, the guest
+/// init launches the boundary as it, and the rendered bootstrap carries it as
+/// the boundary's `ResolvedWorkloadIdentity` — one source of truth for both.
+pub const KUBEVIRT_WORKLOAD_UID: u32 = 10001;
+pub const KUBEVIRT_WORKLOAD_GID: u32 = 10001;
 
 /// Condition reason set on `Ready=False` while the VM is booting. Matches the
 /// gateway's transient-reason vocabulary so the sandbox stays `Provisioning`
@@ -628,7 +636,7 @@ pub fn render_virtual_machine(params: &KubeVirtSandboxParams<'_>) -> DynamicObje
     // The kernel args boot the purpose-built initramfs init, which mounts
     // the containerDisk root read-only and stacks a writable tmpfs overlay
     // (the guest root is writable at runtime and fresh from the image on
-    // every boot).
+    // every boot — the guest is untrusted once a workload has run).
     let kernel_args = KUBEVIRT_KERNEL_ARGS;
     let mut labels = sandbox_labels(sandbox, Some(&params.config.gateway_id));
     let annotations = sandbox_annotations(sandbox);
@@ -791,16 +799,6 @@ pub fn render_virtual_machine(params: &KubeVirtSandboxParams<'_>) -> DynamicObje
 /// `OpenShell` ownership markers.
 const KUBEVIRT_VM_LABEL: &str = "kubevirt.io/domain";
 const KUBEVIRT_VM_LABEL_VALUE: &str = "openshell";
-
-/// The workload identity a `KubeVirt` guest's boundary runs as.
-///
-/// The guest init runs the capability-free boundary as this uid/gid, and the
-/// guest image provisions the matching `sandbox` account. The rendered
-/// bootstrap carries it as the boundary's `ResolvedWorkloadIdentity`, so the
-/// guest init and the boundary agree on the identity without a second source
-/// of truth.
-pub const KUBEVIRT_WORKLOAD_UID: u32 = 10001;
-pub const KUBEVIRT_WORKLOAD_GID: u32 = 10001;
 
 /// Set on the `VirtualMachine` while the driver's create still holds it
 /// `Halted` (the W6 window between capturing the VM's UID and patching
@@ -1428,6 +1426,7 @@ mod tests {
                 cpu_cores: 2,
                 memory: "2Gi".to_string(),
                 workspace_pvc: true,
+                guest_mode: crate::config::KubeVirtGuestMode::CapabilityFree,
             },
             shared_supervisor: Some(crate::SharedSupervisorConfig {
                 service_name: "openshell-supervisor".to_string(),
@@ -1825,6 +1824,7 @@ mod kubevirt_review_tests {
                 cpu_cores: 2,
                 memory: "2Gi".to_string(),
                 workspace_pvc: true,
+                guest_mode: crate::config::KubeVirtGuestMode::CapabilityFree,
             },
             shared_supervisor: Some(crate::SharedSupervisorConfig {
                 service_name: "openshell-supervisor".to_string(),
@@ -2860,8 +2860,9 @@ mod kubevirt_review_tests {
 
     #[test]
     fn kubevirt_runtime_requires_dedicated_supervisor() {
-        // One supervisor per sandbox: the shared topology is refused for the
-        // KubeVirt runtime, and only the dedicated Pod has run live.
+        // Every KubeVirt guest is the untrusted root class, so the runtime
+        // requires the dedicated supervisor: a shared supervisor would let
+        // a parser bug reached by a hostile root guest cross tenants.
         let mut cfg = review_config();
         cfg.shared_supervisor = None;
         assert!(cfg.validate_kubevirt_config().is_ok());

@@ -1221,22 +1221,52 @@ pub async fn run_sandbox_instance(
         );
     }
     let startup_status = startup.in_scope(openshell_otel::ErrorStatusGuard::current);
-    let (image_yaml, invalid_image) = selected_backend
-        .discover_policy(sandbox_bearer.clone(), attach_request_timeout)
-        .instrument(tracing::info_span!(parent: &startup, "supervisor.boundary.discover_policy"))
-        .await?;
-    let image_discovery = if invalid_image {
-        ImagePolicyDiscovery::Invalid
-    } else if let Some(yaml) = image_yaml {
-        openshell_policy::parse_sandbox_policy(&yaml)
-            .map_or(ImagePolicyDiscovery::Invalid, |policy| {
-                ImagePolicyDiscovery::Policy(Box::new(policy))
-            })
-    } else {
-        ImagePolicyDiscovery::Missing
-    };
-
     let vm_policy_identity = selected_backend.vm_policy_identity();
+    // The workload mode comes from the TRUSTED launch descriptor. An
+    // outside-only root guest owns its VM, so neither its boundary nor
+    // anything it reports is trusted.
+    let untrusted_guest = selected_backend.untrusted_guest();
+    // Mark every event this supervisor emits as guest-sourced when the
+    // boundary is an untrusted guest: process exits, connection identity, and
+    // any other boundary-reported payload are guest data, not verified
+    // observations. The dedicated supervisor serves exactly one sandbox, so
+    // the process-wide mark is exact.
+    openshell_ocsf::ctx::set_guest_data_origin(untrusted_guest);
+    // An untrusted guest's boundary must never be asked for policy: the guest
+    // (including its boundary and anything it plants at
+    // /etc/openshell/policy.yaml) is untrusted, so its reply cannot become the
+    // sandbox's enforcement baseline. Discovery is skipped entirely; the
+    // baseline comes from the gateway's policy or, when none is configured,
+    // from the restrictive default — and the guest-supplied YAML is never
+    // synced to the gateway.
+    let image_discovery = if untrusted_guest {
+        ocsf_emit!(
+            ConfigStateChangeBuilder::new(ocsf_ctx())
+                .severity(SeverityId::Informational)
+                .status(StatusId::Success)
+                .state(StateId::Other, "disabled")
+                .message("Image policy discovery disabled: the boundary is an untrusted guest")
+                .build()
+        );
+        ImagePolicyDiscovery::Missing
+    } else {
+        let (image_yaml, invalid_image) = selected_backend
+            .discover_policy(sandbox_bearer.clone(), attach_request_timeout)
+            .instrument(
+                tracing::info_span!(parent: &startup, "supervisor.boundary.discover_policy"),
+            )
+            .await?;
+        if invalid_image {
+            ImagePolicyDiscovery::Invalid
+        } else if let Some(yaml) = image_yaml {
+            openshell_policy::parse_sandbox_policy(&yaml)
+                .map_or(ImagePolicyDiscovery::Invalid, |policy| {
+                    ImagePolicyDiscovery::Policy(Box::new(policy))
+                })
+        } else {
+            ImagePolicyDiscovery::Missing
+        }
+    };
 
     // Load policy and initialize OPA engine
     let sandbox_name_for_agg = sandbox.clone();
@@ -1258,6 +1288,7 @@ pub async fn run_sandbox_instance(
         &extension_credentials,
         LocalPolicyIdentity::Required,
         vm_policy_identity,
+        untrusted_guest,
         Some(image_discovery),
         &RemoteStartupGateway {
             gateway: gateway.clone(),
@@ -1702,6 +1733,7 @@ pub async fn run_sandbox_instance(
             engine: poll_engine,
             loaded_policy_origin,
             vm_identity: vm_policy_identity,
+            untrusted_guest,
             entrypoint_pid: poll_pid,
             interval_secs: poll_interval_secs,
             ocsf_enabled: poll_ocsf_enabled,
@@ -1804,6 +1836,7 @@ pub async fn run_sandbox_instance(
             app_routes
                 .as_ref()
                 .map(app_listener::Routes::installation_source),
+            untrusted_guest,
         )
         .instrument(tracing::info_span!(parent: &startup, "supervisor.access.start"))
         .await?;
@@ -2937,6 +2970,7 @@ async fn load_policy(
         extension_credentials,
         local_policy_identity,
         None,
+        false,
         None,
         &RemoteStartupGateway {
             gateway: openshell_gateway,
@@ -2958,6 +2992,7 @@ async fn load_policy_with_gateway(
     extension_credentials: &openshell_extension_core::ExtensionCredentialStore,
     local_policy_identity: LocalPolicyIdentity,
     vm_identity: Option<VmPolicyIdentity>,
+    untrusted_guest: bool,
     image_discovery: Option<ImagePolicyDiscovery>,
     gateway: &impl StartupGateway,
 ) -> Result<LoadedPolicy> {
@@ -3015,7 +3050,12 @@ async fn load_policy_with_gateway(
             landlock: config.landlock,
             process: config.process,
         };
-        enrich_sandbox_baseline_paths(&mut policy);
+        // The enrichment is a Landlock accommodation: it injects filesystem
+        // sections an untrusted guest cannot enforce, and its own policy
+        // validation rejects them. A root workload has no Landlock.
+        if !untrusted_guest {
+            enrich_sandbox_baseline_paths(&mut policy);
+        }
         // File mode has no operator-registered middleware to connect.
         return Ok(LoadedPolicy {
             policy,
@@ -3094,18 +3134,21 @@ async fn load_policy_with_gateway(
                         .message("Server returned no policy; attempting local discovery")
                         .build()
                 );
-                let mut discovered = match &discovery {
-                    ImagePolicyDiscovery::Policy(policy) => *policy.clone(),
-                    ImagePolicyDiscovery::Missing => openshell_policy::restrictive_default_policy(),
-                    ImagePolicyDiscovery::Invalid => {
-                        reject_startup_configuration(gateway, &mut rejection_log, id, &instance_id, &snapshot, "Image policy is invalid; replace the sandbox policy to repair configuration", None).await?;
-                        reconciliation_attempts = 0;
-                        continue;
-                    }
+                let Some(mut discovered) =
+                    baseline_policy_from_discovery(&discovery, untrusted_guest)
+                else {
+                    reject_startup_configuration(gateway, &mut rejection_log, id, &instance_id, &snapshot, "Image policy is invalid; replace the sandbox policy to repair configuration", None).await?;
+                    reconciliation_attempts = 0;
+                    continue;
                 };
                 // Enrich before syncing so the gateway baseline includes
-                // baseline paths from the start.
-                enrich_proto_baseline_paths(&mut discovered);
+                // baseline paths from the start. Skipped for an untrusted
+                // guest: the enrichment is a Landlock accommodation, and a
+                // root workload has no Landlock — the injected filesystem
+                // entries are rejected by the policy validation below.
+                if !untrusted_guest {
+                    enrich_proto_baseline_paths(&mut discovered);
+                }
                 strip_proto_provider_policy_entries(&mut discovered);
                 // Sync and re-fetch over a single connection to avoid extra
                 // TLS handshakes.
@@ -3169,8 +3212,15 @@ async fn load_policy_with_gateway(
             // A Cedar-authored policy's Landlock grants come from the Cedar
             // text, not `filesystem`, so its baseline paths are added after
             // extraction in `prepare_startup_configuration` instead.
-            let enriched =
-                !proto_policy.is_cedar() && enrich_proto_baseline_paths(&mut proto_policy);
+            // Skipped for an untrusted guest: the enrichment exists to keep
+            // Landlock from blocking proxy baseline paths, a root workload has
+            // no Landlock, and a synced-back filesystem section would be
+            // rejected by the policy validation below.
+            let enriched = if untrusted_guest {
+                false
+            } else {
+                !proto_policy.is_cedar() && enrich_proto_baseline_paths(&mut proto_policy)
+            };
             let sync_policy = proto_sync_payload_for_enriched_policy(&proto_policy, enriched)
                 .filter(|_| snapshot.policy_source == openshell_core::proto::PolicySource::Sandbox);
             if let Some(sync_policy) = sync_policy {
@@ -3259,6 +3309,27 @@ async fn load_policy_with_gateway(
                 reconciliation_attempts = 0;
                 continue;
             }
+            // An untrusted guest rejects unenforceable policy sections before
+            // any engine or credentials are built: filesystem, Landlock,
+            // identity, and per-binary constraints cannot hold against a root
+            // workload. The mode comes from the trusted launch descriptor,
+            // not from the boundary.
+            if untrusted_guest
+                && let Err(error) = validate_policy_enforceable_for_untrusted_guest(&proto_policy)
+            {
+                reject_startup_configuration(
+                    gateway,
+                    &mut rejection_log,
+                    id,
+                    &instance_id,
+                    &snapshot,
+                    &error.to_string(),
+                    None,
+                )
+                .await?;
+                reconciliation_attempts = 0;
+                continue;
+            }
             let provider =
                 grpc_retry("Startup provider environment", || gateway.provider(id)).await?;
             if provider.provider_env_revision != snapshot.provider_env_revision {
@@ -3268,7 +3339,12 @@ async fn load_policy_with_gateway(
             }
             debug!("Creating policy engine from proto policy data");
             let (engine, policy, captured_provider_credentials) =
-                match prepare_startup_configuration(&snapshot, &proto_policy, &provider) {
+                match prepare_startup_configuration(
+                    &snapshot,
+                    &proto_policy,
+                    &provider,
+                    untrusted_guest,
+                ) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         report_initial_policy_failure(
@@ -3424,6 +3500,93 @@ enum ImagePolicyDiscovery {
     Policy(Box<openshell_core::proto::SandboxPolicy>),
 }
 
+/// The baseline policy a startup uses when the gateway has none.
+///
+/// A trusted boundary's discovered image policy is the baseline. An untrusted
+/// guest's "discovered" policy is guest data — anything the guest reports,
+/// including YAML planted at `/etc/openshell/policy.yaml` in the guest image —
+/// and can never become the baseline, so the class uses the restrictive
+/// default (no filesystem, Landlock, or identity sections; in-guest
+/// enforcement is meaningless for a root workload). Discovery is disabled for
+/// the class at startup, and this function keeps the invariant true even if a
+/// future path reintroduces discovery. `None` means the discovery was invalid
+/// and startup must be rejected.
+fn baseline_policy_from_discovery(
+    discovery: &ImagePolicyDiscovery,
+    untrusted_guest: bool,
+) -> Option<openshell_core::proto::SandboxPolicy> {
+    match discovery {
+        ImagePolicyDiscovery::Policy(policy) if !untrusted_guest => Some(*policy.clone()),
+        ImagePolicyDiscovery::Policy(_) | ImagePolicyDiscovery::Missing => {
+            if untrusted_guest {
+                Some(openshell_policy::restrictive_default_policy_privileged())
+            } else {
+                Some(openshell_policy::restrictive_default_policy())
+            }
+        }
+        ImagePolicyDiscovery::Invalid => None,
+    }
+}
+
+/// Reject policy sections that cannot be enforced against a root workload.
+///
+/// In an untrusted guest, in-guest enforcement is meaningless: Landlock,
+/// filesystem path rules, identity selectors, and per-binary selectors cannot
+/// hold, and the fence plus the supervisor's policy evaluation are the
+/// boundary. A policy that authors those sections promises constraints that
+/// will never hold, so startup and every reload reject it — the operator must
+/// remove the unenforceable sections (a network-only policy is fully
+/// supported).
+///
+/// Keyed off the trusted launch descriptor's mode claim, never a boundary
+/// report: a guest cannot dodge its own validation.
+fn validate_policy_enforceable_for_untrusted_guest(
+    policy: &openshell_core::proto::SandboxPolicy,
+) -> Result<()> {
+    let mut unenforceable: Vec<&'static str> = Vec::new();
+    if policy.is_cedar() {
+        // Cedar's filesystem and process rules have no enforcement point in a
+        // guest the workload owns.
+        unenforceable.push("cedar_policy");
+    }
+    if let Some(filesystem) = policy.filesystem.as_ref()
+        && (filesystem.include_workdir
+            || !filesystem.read_only.is_empty()
+            || !filesystem.read_write.is_empty())
+    {
+        unenforceable.push("filesystem (read_only/read_write/include_workdir)");
+    }
+    if let Some(landlock) = policy.landlock.as_ref()
+        && !landlock.compatibility.is_empty()
+    {
+        unenforceable.push("landlock");
+    }
+    if let Some(process) = policy.process.as_ref()
+        && (!process.run_as_user.is_empty() || !process.run_as_group.is_empty())
+    {
+        unenforceable.push("process (run_as_user/run_as_group)");
+    }
+    // A root workload cannot be pinned to a binary identity, so an authored
+    // binaries list would be silently ignored (the engine runs with
+    // require_binary_identity off).
+    if policy
+        .network_policies
+        .values()
+        .any(|rule| !rule.binaries.is_empty())
+    {
+        unenforceable.push("network per-binary selectors (binaries)");
+    }
+    if unenforceable.is_empty() {
+        return Ok(());
+    }
+    Err(miette::miette!(
+        "untrusted-guest (root-workload) sandboxes cannot enforce {} section(s); remove them \
+         from the policy — the network fence and supervisor-side policy evaluation are the \
+         boundary",
+        unenforceable.join(", ")
+    ))
+}
+
 fn discover_image_policy() -> ImagePolicyDiscovery {
     for path in [
         openshell_policy::CONTAINER_POLICY_PATH,
@@ -3452,6 +3615,7 @@ fn prepare_startup_configuration(
     snapshot: &openshell_core::grpc_client::SettingsPollResult,
     policy: &openshell_core::proto::SandboxPolicy,
     provider: &openshell_core::grpc_client::ProviderEnvironmentResult,
+    untrusted_guest: bool,
 ) -> Result<(PolicyEngine, SandboxPolicy, ProviderCredentialState)> {
     if !snapshot.configuration_admitted {
         return Err(miette::miette!(
@@ -3468,11 +3632,27 @@ fn prepare_startup_configuration(
             "Provider environment revision changed during configuration preparation"
         ));
     }
+    if untrusted_guest {
+        // Nothing secret enters the guest: a root workload can read anything
+        // the in-guest boundary holds, so provider files and environment are
+        // refused supervisor-side. This is the real guarantee; the boundary's
+        // own refusal is defence in depth. Repair by detaching the provider.
+        if !provider.files.is_empty() || !provider.environment.is_empty() {
+            return Err(miette::miette!(
+                "untrusted-guest (root-workload) sandboxes cannot install provider \
+                 files or environment; detach the provider to repair configuration"
+            ));
+        }
+    }
     // The policy's format selects its engine, which validates the policy as
     // it builds, as a reload validates while staging. A Cedar policy builds
     // no OPA engine (see `openshell_supervisor_network::policy_engine`), and
     // a build without Cedar support rejects it here.
-    let engine = policy_runtime::from_proto(policy)?;
+    let engine = if untrusted_guest {
+        policy_runtime::from_proto_untrusted_guest(policy)?
+    } else {
+        policy_runtime::from_proto(policy)?
+    };
     let mut process_policy = SandboxPolicy::try_from(policy.clone())?;
     let filesystem = engine.effective_filesystem(policy)?;
     process_policy.filesystem = filesystem.filesystem.map(Into::into).unwrap_or_default();
@@ -3728,6 +3908,7 @@ async fn reload_gateway_policy_runtime(
         entrypoint_pid,
         middleware,
         None,
+        false,
         || {},
     )
     .await
@@ -3739,6 +3920,7 @@ async fn reload_gateway_configuration_runtime(
     entrypoint_pid: u32,
     middleware: MiddlewareReloadContext<'_>,
     vm_identity: Option<VmPolicyIdentity>,
+    untrusted_guest: bool,
     commit_credentials: impl FnOnce(),
 ) -> std::result::Result<PolicyGenerationGuard, GatewayRuntimeReloadError> {
     if let (Some(identity), Some(policy)) = (vm_identity, policy) {
@@ -3747,6 +3929,15 @@ async fn reload_gateway_configuration_runtime(
         identity
             .validate(policy)
             .map_err(GatewayRuntimeReloadError::PolicyValidation)?;
+    }
+    if untrusted_guest
+        && let Some(policy) = policy
+        && let Err(error) = validate_policy_enforceable_for_untrusted_guest(policy)
+    {
+        // A policy update that authors unenforceable sections must not commit:
+        // the workload mode is fixed for the generation, so the update is
+        // rejected rather than silently dropping the constraints.
+        return Err(GatewayRuntimeReloadError::PolicyValidation(error));
     }
     // The authoritative engine is chosen once at startup from the policy
     // format, so a reload cannot switch formats. Accepting one would leave
@@ -4403,6 +4594,10 @@ struct PolicyPollLoopContext {
     loaded_policy_origin: LoadedPolicyOrigin,
     /// Immutable VM overlay identity, also enforced for global policy updates.
     vm_identity: Option<VmPolicyIdentity>,
+    /// Whether the trusted launch descriptor marks an untrusted (outside-only
+    /// root-workload) guest. Gates supervisor-side policy validation and
+    /// provider-material refusal on every reload, not only at startup.
+    untrusted_guest: bool,
     entrypoint_pid: Arc<AtomicU32>,
     interval_secs: u64,
     ocsf_enabled: Arc<AtomicBool>,
@@ -5539,6 +5734,7 @@ network_policies:
                     uid: 1000,
                     gid: 1001,
                 }),
+                false,
                 Some(ImagePolicyDiscovery::Missing),
                 &active_gateway,
             )
@@ -5631,6 +5827,7 @@ network_policies:
                 uid: 1000,
                 gid: 1001,
             }),
+            false,
             || {
                 committed.store(true, Ordering::SeqCst);
             },
@@ -5675,6 +5872,7 @@ network_policies:
                     &openshell_extension_core::ExtensionCredentialStore::new(),
                     LocalPolicyIdentity::Required,
                     None,
+                    false,
                     Some(ImagePolicyDiscovery::Missing),
                     &gateway,
                 ),
@@ -5752,6 +5950,7 @@ network_policies:
                     &openshell_extension_core::ExtensionCredentialStore::new(),
                     LocalPolicyIdentity::Required,
                     None,
+                    false,
                     Some(ImagePolicyDiscovery::Missing),
                     &gateway,
                 ),
@@ -5798,6 +5997,7 @@ network_policies:
                 &openshell_extension_core::ExtensionCredentialStore::new(),
                 LocalPolicyIdentity::Required,
                 None,
+                false,
                 Some(ImagePolicyDiscovery::Missing),
                 &active_gateway,
             )
@@ -6131,6 +6331,7 @@ network_policies:
                 &openshell_extension_core::ExtensionCredentialStore::new(),
                 LocalPolicyIdentity::Required,
                 None,
+                false,
                 Some(discovery),
                 &startup_gateway,
             )
@@ -6282,6 +6483,7 @@ network_policies:
                 &openshell_extension_core::ExtensionCredentialStore::new(),
                 LocalPolicyIdentity::Required,
                 None,
+                false,
                 Some(discovery),
                 &gateway,
             ),
@@ -6614,6 +6816,7 @@ network_policies:
                 &openshell_extension_core::ExtensionCredentialStore::new(),
                 LocalPolicyIdentity::Required,
                 None,
+                false,
                 Some(ImagePolicyDiscovery::Missing),
                 &gateway,
             ),
@@ -6709,6 +6912,7 @@ network_policies:
                         &openshell_extension_core::ExtensionCredentialStore::new(),
                         LocalPolicyIdentity::Required,
                         None,
+                        false,
                         Some(discovery.clone()),
                         &gateway,
                     ),
@@ -6795,9 +6999,12 @@ network_policies:
             openshell_core::proto::PolicySource::Sandbox,
         );
         snapshot.provider_env_revision = 10;
-        assert!(prepare_startup_configuration(&snapshot, &policy, &startup_provider(11)).is_err());
+        assert!(
+            prepare_startup_configuration(&snapshot, &policy, &startup_provider(11), false)
+                .is_err()
+        );
         let (_, _, credentials) =
-            prepare_startup_configuration(&snapshot, &policy, &startup_provider(10))
+            prepare_startup_configuration(&snapshot, &policy, &startup_provider(10), false)
                 .expect("matching generation is admitted");
         assert_eq!(credentials.revision(), 10);
     }
@@ -6840,8 +7047,9 @@ network_policies:
             provider
                 .non_secret_environment_keys
                 .push("PROJECT_ID".to_string());
-            let (_, _, credentials) = prepare_startup_configuration(&snapshot, &policy, &provider)
-                .expect("withheld credentials preserve fail-closed startup");
+            let (_, _, credentials) =
+                prepare_startup_configuration(&snapshot, &policy, &provider, false)
+                    .expect("withheld credentials preserve fail-closed startup");
             assert_eq!(credentials.revision(), 10);
             assert!(credentials.snapshot().child_env.contains_key("PROJECT_ID"));
         }
@@ -6858,7 +7066,7 @@ network_policies:
         let mut provider = startup_provider(0);
         provider.readiness_reason = ProviderReadinessReason::CredentialInstallFailed;
 
-        assert!(prepare_startup_configuration(&snapshot, &policy, &provider).is_err());
+        assert!(prepare_startup_configuration(&snapshot, &policy, &provider, false).is_err());
     }
 
     #[test]
@@ -6872,13 +7080,59 @@ network_policies:
         for _restart in 0..2 {
             snapshot.configuration_admitted = false;
             assert!(
-                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0)).is_err()
+                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), false)
+                    .is_err()
             );
             snapshot.configuration_admitted = true;
             assert!(
-                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0)).is_ok()
+                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), false)
+                    .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn untrusted_guest_refuses_unenforceable_policy_sections() {
+        // A network-only policy is the supported shape: the fence and the
+        // supervisor's evaluation are the whole boundary for a root workload.
+        let network_only = openshell_policy::parse_sandbox_policy(
+            r#"
+version: 1
+network_policies:
+  redis:
+    name: redis
+    endpoints:
+      - host: redis.example.com
+        port: 6379
+        protocol: tcp
+"#,
+        )
+        .expect("parse network-only policy");
+        assert!(
+            validate_policy_enforceable_for_untrusted_guest(&network_only).is_ok(),
+            "a network-only policy must be accepted"
+        );
+
+        // Per-binary selectors: the engine runs with require_binary_identity
+        // off for a root workload, so the restriction would never hold.
+        let with_binaries = proto_tcp_policy_fixture();
+        let error = validate_policy_enforceable_for_untrusted_guest(&with_binaries)
+            .expect_err("per-binary selectors must be refused");
+        assert!(error.to_string().contains("binaries"), "{error}");
+
+        // Filesystem and identity sections have no enforcement point either.
+        let mut with_filesystem = network_only.clone();
+        with_filesystem.filesystem = Some(openshell_core::proto::FilesystemPolicy {
+            read_only: vec!["/etc".into()],
+            ..Default::default()
+        });
+        assert!(validate_policy_enforceable_for_untrusted_guest(&with_filesystem).is_err());
+        let mut with_process = network_only;
+        with_process.process = Some(openshell_core::proto::ProcessPolicy {
+            run_as_user: "10001".into(),
+            ..Default::default()
+        });
+        assert!(validate_policy_enforceable_for_untrusted_guest(&with_process).is_err());
     }
 
     #[test]
@@ -6896,7 +7150,9 @@ network_policies:
             1,
             openshell_core::proto::PolicySource::Sandbox,
         );
-        assert!(prepare_startup_configuration(&snapshot, &policy, &startup_provider(0)).is_err());
+        assert!(
+            prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), false).is_err()
+        );
     }
 
     fn proto_provenance_policy_fixture() -> openshell_core::proto::SandboxPolicy {
@@ -7273,6 +7529,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 connector: &default_middleware_connector(),
             },
             None,
+            false,
             || {},
         )
         .await
@@ -7407,6 +7664,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 connector: &default_middleware_connector(),
             },
             None,
+            false,
             || {},
         )
         .await
@@ -7492,7 +7750,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
             openshell_core::proto::PolicySource::Sandbox,
         );
         let (engine, _, _) =
-            prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
+            prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), false)
                 .expect("Cedar startup configuration");
         assert_eq!(engine.label(), "cedar");
     }
@@ -7507,7 +7765,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
             1,
             openshell_core::proto::PolicySource::Sandbox,
         );
-        let error = prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
+        let error = prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), false)
             .expect_err("Cedar policy is unsupported");
         assert!(
             error
@@ -7534,7 +7792,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 openshell_core::proto::PolicySource::Sandbox,
             );
             let (_, process_policy, _) =
-                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
+                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), false)
                     .expect("Cedar startup configuration");
             process_policy.filesystem
         };

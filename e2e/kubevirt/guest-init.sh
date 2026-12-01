@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# KubeVirt guest init for OpenShell sandboxes.
+# KubeVirt guest init for OpenShell sandboxes (proof of concept).
 #
 # Runs as PID 1 (kernel arg init=/opt/openshell/init inside the purpose-built
 # containerDisk from e2e/kubevirt/build-guest-image.sh). Modeled on the libkrun
@@ -41,7 +41,7 @@ export TERM=xterm
 BOOT_START=$(date +%s 2>/dev/null || echo 0)
 ts() {
     now=$(date +%s 2>/dev/null || echo 0)
-    echo "[openshell-guest-init $((now - BOOT_START))s] $*"
+    echo "[kvpoc-init $((now - BOOT_START))s] $*"
 }
 
 mount_fs() {
@@ -156,6 +156,31 @@ read_bootstrap_config() {
     fi
 }
 
+# Run a shell command as the workload identity. In the capability-free mode
+# that is the guest image's `sandbox` account; in the outside-only mode the
+# workload is root and no credential change is needed.
+as_workload() {
+    if [ "${WORKLOAD_ID}" = "0" ]; then
+        sh -c "$1"
+    else
+        su -s /bin/sh sandbox -c "$1"
+    fi
+}
+
+# Give the workspace to the workload identity.
+#
+# ONE piece for both modes (and for any later root workload): the virtio-fs
+# share arrives owned by the launcher fsGroup, because virtiofsd runs as that
+# uid, unprivileged, and cannot switch credentials to the guest workload uid.
+# The mount is idmapped so the on-disk fsGroup and the workload's uid/gid
+# translate into each other; then the share is seeded and adopted *as the
+# workload*, never as guest root, so nothing the workload cannot later read is
+# ever written.
+#
+# The workload id is the only thing the mode changes: 10001 (the image's
+# `sandbox` account) or 0 (real root). `idmap-mount` builds the matching map —
+# `share <-> workload` for a root workload, `share <-> workload` plus an
+# identity entry for root otherwise.
 mount_workspace() {
     mkdir -p /sandbox
     # The workspace PVC arrives as a virtio-fs share (filesystem PVCs are not
@@ -166,30 +191,25 @@ mount_workspace() {
         ts "WARNING: workspace virtio-fs share not available"
         return 0
     fi
-    # The share arrives owned by the launcher fsGroup (virtiofsd runs as
-    # that uid, unprivileged, and cannot switch credentials to the guest
-    # workload uid): idmap the mount so the workload uid/gid and the
-    # on-disk fsGroup translate into each other, then seed as the
-    # workload user (root is unmapped through the idmap).
     share_gid="$(stat -c %g /sandbox 2>/dev/null || echo 0)"
     if [ -x /usr/local/bin/idmap-mount ] \
-        && [ "${share_gid}" != "0" ] && [ "${share_gid}" != "10001" ] \
-        && /usr/local/bin/idmap-mount /sandbox "${share_gid}" 10001; then
-        ts "workspace idmapped (on-disk id ${share_gid} <-> guest 10001)"
+        && [ "${share_gid}" != "0" ] && [ "${share_gid}" != "${WORKLOAD_ID}" ] \
+        && /usr/local/bin/idmap-mount /sandbox "${share_gid}" "${WORKLOAD_ID}"; then
+        ts "workspace idmapped (on-disk id ${share_gid} <-> workload ${WORKLOAD_ID})"
         if [ ! -f /sandbox/.openshell-seeded ] && [ -d /sandbox-seed ]; then
-            su -s /bin/sh sandbox -c \
-                'cp -a /sandbox-seed/. /sandbox/ && touch /sandbox/.openshell-seeded' \
+            as_workload 'cp -a /sandbox-seed/. /sandbox/ && touch /sandbox/.openshell-seeded' \
                 2>/dev/null || true
         fi
-        # Adopt files left by pre-idmap generations (created as other ids).
-        su -s /bin/sh sandbox -c 'chown -R 10001:10001 /sandbox' 2>/dev/null || true
+        # Adopt files left by a previous generation or the other mode
+        # (created as other ids).
+        as_workload "chown -R ${WORKLOAD_ID}:${WORKLOAD_ID} /sandbox" 2>/dev/null || true
     else
-        ts "WARNING: workspace idmap unavailable; writes as the workload uid will fail"
+        ts "WARNING: workspace idmap unavailable; writes as the workload uid may fail"
         if [ ! -f /sandbox/.openshell-seeded ] && [ -d /sandbox-seed ]; then
-            cp -a /sandbox-seed/. /sandbox/ 2>/dev/null || true
-            touch /sandbox/.openshell-seeded 2>/dev/null || true
+            as_workload 'cp -a /sandbox-seed/. /sandbox/ && touch /sandbox/.openshell-seeded' \
+                2>/dev/null || true
         fi
-        chown -R 10001:10001 /sandbox 2>/dev/null || true
+        as_workload "chown -R ${WORKLOAD_ID}:${WORKLOAD_ID} /sandbox" 2>/dev/null || true
     fi
     ts "workspace PVC mounted (virtio-fs)"
 }
@@ -212,6 +232,41 @@ main() {
         return 1
     fi
     read_bootstrap_config
+    # The driver renders the guest mode and the matching workload identity
+    # into the payload; both come from one config value on its side, so the
+    # guest image is the same for every mode and the init branches here.
+    #
+    # The identity must agree with the mode, or the payload is tampered or
+    # mismatched: the capability-free mode runs the image's unprivileged
+    # account (never root), and the outside-only mode runs real guest root.
+    local launch_uid launch_gid
+    launch_uid="${OPENSHELL_WORKLOAD_UID:-}"
+    launch_gid="${OPENSHELL_WORKLOAD_GID:-}"
+    GUEST_MODE="${OPENSHELL_WORKLOAD_MODE:-}"
+    if [ -z "${launch_uid}" ] || [ -z "${launch_gid}" ]; then
+        ts "FATAL: payload is missing the workload identity"
+        return 1
+    fi
+    case "${GUEST_MODE}" in
+        capability-free)
+            if [ "${launch_uid}" = "0" ] || [ "${launch_gid}" = "0" ]; then
+                ts "FATAL: capability-free mode requires a nonzero workload identity; payload identity ${launch_uid}:${launch_gid} is invalid"
+                return 1
+            fi
+            ;;
+        outside-only)
+            if [ "${launch_uid}" != "0" ] || [ "${launch_gid}" != "0" ]; then
+                ts "FATAL: outside-only mode runs the workload as root; payload identity ${launch_uid}:${launch_gid} is invalid"
+                return 1
+            fi
+            ;;
+        *)
+            ts "FATAL: payload carries no recognised guest mode ('${GUEST_MODE}')"
+            return 1
+            ;;
+    esac
+    ts "guest mode ${GUEST_MODE} (workload ${launch_uid}:${launch_gid})"
+    WORKLOAD_ID="${launch_uid}"
     mount_workspace
     ts "starting openshell-sandbox"
     # Stage the boundary bootstrap artifacts from the cloud-init payload
@@ -219,18 +274,6 @@ main() {
     # BoundaryConfig, mode 0600, then launch the boundary. The boundary
     # deletes its config and TLS material after loading them.
     if [ -n "${OPENSHELL_BOUNDARY_CONFIG_B64:-}" ]; then
-        # L1: capture the workload identity from the payload BEFORE
-        # staging unsets it; the same values drive both the chown in
-        # staging and the launch arguments. They come from the same
-        # ResolvedWorkloadIdentity the boundary config carries
-        # (render_guest_payload), so there is no second source of truth.
-        local launch_uid launch_gid
-        launch_uid="${OPENSHELL_WORKLOAD_UID}"
-        launch_gid="${OPENSHELL_WORKLOAD_GID}"
-        if [ -z "${launch_uid}" ] || [ -z "${launch_gid}" ]; then
-            ts "FATAL: payload is missing the workload identity"
-            return 1
-        fi
         stage_boundary_bootstrap
         # G2: assert the environment is clean before launching the child.
         # The boundary inherits PID 1's env; any B64 or token var here
@@ -241,16 +284,18 @@ main() {
         fi
         ts "environment verified clean (no B64 or token vars)"
         # Run the boundary as a child (not exec) so PID 1 can power off on
-        # exit (see the wait + poweroff below). The guest boots OpenShell's
-        # capability-free boundary: the workload runs as the guest image's
-        # unprivileged account and keeps the full in-guest posture
-        # (capability drop, no_new_privs, Landlock, seccomp) on top of the
-        # per-sandbox egress fence. A zero identity is never a valid guest
-        # payload — PID 1 is the only root process in the guest.
-        if [ "${launch_uid}" = "0" ] || [ "${launch_gid}" = "0" ]; then
-            ts "FATAL: the guest workload identity must be nonzero; payload identity ${launch_uid}:${launch_gid} is invalid"
-            return 1
-        fi
+        # exit (see the wait + poweroff below).
+        #
+        # capabilities-free: the workload is the image's unprivileged account
+        # and keeps the full in-guest posture (capability drop, no_new_privs,
+        # Landlock, child seccomp) on top of the per-sandbox egress fence.
+        #
+        # outside-only: the workload is real guest root, so no in-guest
+        # enforcement is applied (it would be theatre) and every control is
+        # outside the guest — the fence, the supervisor's policy, and the
+        # driver's checks. Policies it cannot enforce are refused at
+        # admission rather than silently ignored.
+        #
         # The boundary binary comes from the initramfs bind path when
         # staged (the initramfs pins the image inode at
         # /run/openshell/openshell-sandbox); otherwise the rootfs copy is
@@ -262,11 +307,16 @@ main() {
             BOUNDARY_BIN=/run/openshell/openshell-sandbox
             ts "boundary from the verified trusted path (${BOUNDARY_BIN})"
         fi
-        ts "launching capability-free boundary as ${launch_uid}:${launch_gid}"
-        # shellcheck disable=SC2086
-        "${BOUNDARY_BIN}" launch-capability-free \
-            "${launch_uid}" "${launch_gid}" \
-            /.openshell/state/bootstrap/boundary.json &
+        if [ "${GUEST_MODE}" = "outside-only" ]; then
+            ts "launching privileged (outside-only root) boundary"
+            "${BOUNDARY_BIN}" launch-privileged \
+                /.openshell/state/bootstrap/boundary.json &
+        else
+            ts "launching capability-free boundary as ${launch_uid}:${launch_gid}"
+            "${BOUNDARY_BIN}" launch-capability-free \
+                "${launch_uid}" "${launch_gid}" \
+                /.openshell/state/bootstrap/boundary.json &
+        fi
         SANDBOX_PID=$!
     else
         # No boundary payload: the gateway cannot have created this VM

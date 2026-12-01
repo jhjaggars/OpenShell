@@ -349,6 +349,7 @@ impl KubernetesComputeDriver {
             &fence.resource_version,
             fence.spec,
             &supervisor,
+            self.config.kubevirt.guest_mode,
         )
         .map_err(KubernetesDriverError::Precondition)?;
 

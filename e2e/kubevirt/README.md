@@ -108,9 +108,9 @@ sandbox**. `supervisor_topology = "gateway"` is rejected for this runtime.
 | File | Purpose |
 |---|---|
 | `build-guest-image.sh` | Builds the `openshell/sandbox-vm:dev` containerDisk (Alpine rootfs + static musl `openshell-sandbox` + guest init + kernel, repacked initramfs, KubeVirt's `container-disk` helper). |
-| `guest-init.sh` | Guest PID-1 init (baked into the image): network setup, bootstrap staging, workspace mount, then the capability-free boundary as a child, and poweroff when it exits. |
+| `guest-init.sh` | Guest PID-1 init (baked into the image): network setup, bootstrap staging, workspace mount, then the boundary as a child in the payload's guest mode, and poweroff when it exits. |
 | `initramfs-init.sh` | Boot-stage initramfs init: mounts the read-only containerDisk root, stacks the writable tmpfs overlay, bind-pins the guest init + boundary binary from the image, and switch_roots. |
-| `idmap-mount.c` | Static-musl helper that idmaps the virtiofs workspace mount to the workload uid/gid (virtiofsd runs as the launcher's fsGroup and cannot switch credentials to the guest workload uid). Required for `/sandbox` to be writable by the workload. |
+| `idmap-mount.c` | Static-musl helper that idmaps the virtiofs workspace mount to the workload id (virtiofsd runs as the launcher's fsGroup and cannot switch credentials to the guest workload identity). Required for `/sandbox` to be writable by the workload; the workload id is 10001 in the capability-free mode and 0 for an outside-only workload. |
 | `demo.sh` | Starts a host gateway (TLS) against the local cluster and registers it as the CLI's mTLS gateway; `--demo` then runs `run-demo.sh` against it. Without `--demo` it holds the gateway in the foreground for hand-driven CLI runs. |
 | `run-demo.sh` | The full acceptance run (10 steps, no failure tolerance): create → Ready, fence check, exec, env scrub, L4/L7 policy, direct-egress block, stop/start with stable VM/fence UIDs (a rotated and re-claimed supervisor Pod UID), fence drift verification, main-process exit → Error, delete with zero leftovers. |
 | `demo-policy.yaml` | The acceptance policy: one raw-TCP allowance, L4 denial, and L7 HTTPS GET-allow/POST-deny. |
@@ -295,6 +295,61 @@ Secret, instance registration) — during that window the VM carries the
 `openshell.ai/kubevirt-create-in-flight` annotation so the watch reports
 `Bootstrapping` (Provisioning) rather than `Suspended` (Stopped, which would
 withdraw the just-registered instance).
+
+### The two guest modes
+
+`kubevirt.guest_mode` picks who the workload is; the guest image is the same in
+both modes, because the driver carries the mode in the bootstrap payload's
+`OPENSHELL_WORKLOAD_MODE` and `guest-init.sh` branches on it.
+
+| | `capability-free` (default) | `outside-only` |
+|---|---|---|
+| Workload | the image's `sandbox` account, 10001:10001 | real guest uid 0, all capabilities |
+| Boundary launch | `launch-capability-free <uid> <gid> <config>` | `launch-privileged <config>` |
+| In-guest enforcement | capability drop, `no_new_privs`, Landlock, child seccomp, mediated network broker | none — skipped rather than faked |
+| Supervisor trust class | trusted boundary | untrusted guest |
+| Policies that hold | network by the supervisor, filesystem by Landlock, binary and process rules by the seccomp broker | network only, while traffic goes through the relay |
+| `/sandbox` | idmapped to 10001 | idmapped to 0 (root acts as the on-disk fsGroup) |
+
+An outside-only guest is refused rather than silently weakened: the supervisor
+skips image policy discovery, refuses provider files and environment, builds
+the policy engine with `require_binary_identity` off, and rejects any policy
+that authors filesystem, landlock, process identity, per-binary, or Cedar
+sections. `demo-policy-outside-only.yaml` is the matching network-only policy;
+`demo-policy.yaml`'s `binaries` lists are meaningless for a root workload and
+are rejected.
+
+To run the lane against the root mode, set the driver config in the gateway
+config that `demo.sh` writes:
+
+```toml
+[openshell.drivers.kubernetes.kubevirt]
+guest_mode = "outside-only"
+```
+
+then:
+
+```shell
+# create, exec as uid 0, prove the root overlay and the fence
+openshell sandbox create --detach --name kvroot --policy e2e/kubevirt/demo-policy-outside-only.yaml
+openshell sandbox exec kvroot -- id
+openshell sandbox exec kvroot -- sh -c 'echo written-by-root > /sandbox/probe && cat /sandbox/probe'
+openshell sandbox exec kvroot -- sh -c 'apk add --no-cache tree && tree /sandbox'   # needs real root
+openshell sandbox exec kvroot -- sh -c 'nc -w3 1.1.1.1 443; echo "direct egress rc=$?"'
+openshell sandbox stop kvroot && openshell sandbox start kvroot
+openshell sandbox exec kvroot -- ls /usr/bin/tree || echo "root overlay wiped by stop/start"
+openshell sandbox delete kvroot
+```
+
+What a denied egress looks like: the relay accepts the connection before the
+supervisor decides, so a denied TCP connect completes its handshake and is
+then reset. The authoritative record is the supervisor's OCSF denial, not the
+client's error.
+
+`run-probes.sh` is the adversarial lane for this mode: it records what a root
+guest can do to its own VM (reset, iTCO watchdog, a lying guest agent,
+virtiofsd's operation surface, launcher-netns listeners). It is an artifact,
+not a check — nothing schedules it.
 
 ### The demo policy and the busybox binary-identity gotcha
 

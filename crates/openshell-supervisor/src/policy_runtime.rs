@@ -25,3 +25,23 @@ pub fn from_proto(policy: &SandboxPolicy) -> Result<PolicyEngine> {
     }
     Ok(Arc::new(OpaEngine::from_proto(policy)?).into())
 }
+
+/// Build the policy engine for an untrusted (root-workload) guest.
+///
+/// Per-binary selectors are not operative there: the workload owns the guest
+/// and whatever executable identity the boundary reports, so a rule scoped to
+/// a binary would deny every connection it claims to allow. The supervisor
+/// rejects policies that author such selectors instead of ignoring them, so
+/// the engine is built with `require_binary_identity = false` and every rule
+/// stays endpoint/L7 scoped.
+pub fn from_proto_untrusted_guest(policy: &SandboxPolicy) -> Result<PolicyEngine> {
+    if policy.is_cedar() {
+        return Err(miette::miette!(
+            "Cedar policies are not supported for untrusted (root-workload) guests"
+        ));
+    }
+    Ok(Arc::new(OpaEngine::from_proto_with_pid_and_binary_identity(
+        policy, 0, false,
+    )?)
+    .into())
+}

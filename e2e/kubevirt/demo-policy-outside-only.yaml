@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Acceptance policy for a KubeVirt sandbox in the outside-only (root) mode.
+#
+# The workload is real guest root, so nothing inside the guest is a control:
+# the per-sandbox egress fence and the supervisor's policy evaluation are the
+# whole boundary. The supervisor therefore refuses every section it cannot
+# enforce against root — filesystem, landlock, process identity, per-binary
+# selectors, and Cedar — so this policy is network-only and names no binaries.
+# (Compare demo-policy.yaml, whose `binaries` lists are meaningless here: a
+# root workload owns the executable identity the supervisor would match.)
+version: 1
+
+network_policies:
+  l4_allowed:
+    name: l4-allowed
+    endpoints:
+      - host: one.one.one.one
+        port: 443
+        protocol: tcp
+  l7_https:
+    name: l7-https
+    endpoints:
+      - host: example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: /
+        deny_rules:
+          - method: POST
+            path: /
