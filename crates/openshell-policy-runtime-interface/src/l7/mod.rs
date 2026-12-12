@@ -300,10 +300,6 @@ impl L7EndpointConfig {
     pub fn path_specificity(&self) -> usize {
         openshell_core::endpoint_path::path_specificity(&self.path)
     }
-
-    pub fn deny_uninspected_body_credentials(&self, has_resolver: bool) -> bool {
-        !self.allow_uninspected_credentials && (self.provider_credentialed || has_resolver)
-    }
 }
 
 pub fn endpoint_path_matches(pattern: &str, path: &str) -> bool {

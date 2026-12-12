@@ -680,27 +680,6 @@ mod tests {
     }
 
     #[test]
-    fn generic_resolver_enables_rest_body_backstop_without_provider_marker() {
-        let val = serde_json::from_str::<EndpointConfig>(
-            r#"{"protocol":"rest","host":"api.example.com","ports":[443]}"#,
-        )
-        .unwrap();
-        let config = parse_l7_config(&val).unwrap();
-        assert!(!config.deny_uninspected_body_credentials(false));
-        assert!(config.deny_uninspected_body_credentials(true));
-
-        let opted_in = serde_json::from_str::<EndpointConfig>(
-            r#"{"protocol":"rest","host":"api.example.com","ports":[443],"allow_uninspected_credentials":true}"#,
-        )
-        .unwrap();
-        assert!(
-            !parse_l7_config(&opted_in)
-                .unwrap()
-                .deny_uninspected_body_credentials(true)
-        );
-    }
-
-    #[test]
     fn parse_l7_config_allow_encoded_slash_defaults_false() {
         let val = serde_json::from_str::<EndpointConfig>(
             r#"{"protocol": "rest", "host": "api.example.com", "port": 443}"#,

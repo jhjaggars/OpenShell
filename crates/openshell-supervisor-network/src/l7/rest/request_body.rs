@@ -816,11 +816,7 @@ fn live_inspection_outcome(uploaded: &Result<()>) -> Outcome {
                 ),
             ..
         }) => Outcome::Cancelled,
-        _ if error.downcast_ref::<BodyCredentialError>().is_some()
-            || error.downcast_ref::<UnresolvedPlaceholderError>().is_some() =>
-        {
-            Outcome::Denied
-        }
+        _ if error.downcast_ref::<UnresolvedPlaceholderError>().is_some() => Outcome::Denied,
         _ => Outcome::Error,
     }
 }
@@ -915,9 +911,6 @@ where
     let run = body.run_to(client, sender, upstream_failed, correlation);
     let upstream_for_write = &mut *upstream;
     let write = async move {
-        let mut scanner = options
-            .deny_uninspected_credentials
-            .then(|| ReservedMarkerStreamGuard::new(options.body_classifier));
         let mut fixed_length = None;
         // Declared body bytes not yet written, and what would complete the
         // request: its final byte, or the whole head of an empty body. They
@@ -967,13 +960,7 @@ where
                         .into_diagnostic()
                         .map_err(LiveWriteError::Failed)?;
                 }
-                HttpBodyOutput::Chunk(data) if fixed_length.is_some() => {
-                    let mut data = match scanner.as_mut() {
-                        Some(scanner) => scanner
-                            .push(&data)
-                            .map_err(|error| LiveWriteError::Failed(error.into()))?,
-                        None => data,
-                    };
+                HttpBodyOutput::Chunk(mut data) if fixed_length.is_some() => {
                     if fixed_length == Some(true) && !data.is_empty() {
                         remaining = remaining.checked_sub(data.len() as u64).ok_or_else(|| {
                             LiveWriteError::Failed(miette!(
@@ -989,7 +976,7 @@ where
                         .map_err(LiveWriteError::Failed)?;
                 }
                 HttpBodyOutput::End { .. } if fixed_length.is_some() => {
-                    return Ok((scanner, fixed_length, withheld));
+                    return Ok((fixed_length, withheld));
                 }
                 _ => {
                     return Err(LiveWriteError::Failed(miette!(
@@ -1001,7 +988,7 @@ where
         Err(LiveWriteError::OutputEnded)
     };
     let (finish, written): (Result<HttpPipelineFinish>, _) = tokio::join!(run, write);
-    let (finish, (scanner, fixed_length, withheld)) = match (finish, written) {
+    let (finish, (fixed_length, withheld)) = match (finish, written) {
         (_, Err(LiveWriteError::Failed(error))) | (Err(error), _) => return Err(error),
         (Ok(_), Err(LiveWriteError::OutputEnded)) => {
             return Err(miette!("request middleware output ended early"));
@@ -1009,9 +996,6 @@ where
         (Ok(finish), Ok(written)) => (finish, written),
     };
     write_body_bytes(upstream, &withheld, options).await?;
-    if let Some(scanner) = scanner {
-        write_live_bytes(upstream, &scanner.finish()?, fixed_length, options).await?;
-    }
     if fixed_length == Some(true) {
         if !finish.trailers.is_empty() {
             // The upstream already has the whole body; Content-Length framing
@@ -1023,11 +1007,6 @@ where
     write_body_bytes(upstream, b"0\r\n", options).await?;
     for trailer in finish.trailers {
         let encoded = format!("{}: {}\r\n", trailer.name, trailer.value);
-        if options.deny_uninspected_credentials
-            && contains_reserved_credential_marker_bytes(encoded.as_bytes())
-        {
-            return Err(BodyCredentialError::Trailer.into());
-        }
         write_body_bytes(upstream, encoded.as_bytes(), options).await?;
     }
     write_body_bytes(upstream, b"\r\n", options).await

@@ -800,13 +800,11 @@ where
         RelayRequestOptions {
             request_id: None,
             resolver,
-            body_classifier: None,
             mcp_request_validation: None,
             credential_generation: None,
             generation_guard,
             websocket_extensions: WebSocketExtensionMode::Preserve,
             request_body_credential_rewrite: false,
-            deny_uninspected_credentials: false,
             identity_response_coding: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: "",
@@ -829,14 +827,12 @@ pub(crate) enum WebSocketExtensionMode {
 pub(crate) struct RelayRequestOptions<'a> {
     pub(crate) request_id: Option<&'a str>,
     pub(crate) resolver: Option<&'a SecretResolver>,
-    pub(crate) body_classifier: Option<&'a openshell_core::secrets::body::BodyCredentialClassifier>,
     /// Revalidate buffered MCP requests after header transformations.
     pub(crate) mcp_request_validation: Option<McpRequestValidation<'a>>,
     pub(crate) credential_generation: Option<CredentialGenerationGuard<'a>>,
     pub(crate) generation_guard: Option<&'a PolicyGenerationGuard>,
     pub(crate) websocket_extensions: WebSocketExtensionMode,
     pub(crate) request_body_credential_rewrite: bool,
-    pub(crate) deny_uninspected_credentials: bool,
     /// Ask the upstream for an identity-coded response.
     ///
     /// The relay sets it when an HTTP hook response stage may inspect
@@ -1237,11 +1233,6 @@ where
             response_middleware,
         )
         .await;
-        if let Err(error) = &relayed
-            && let Some(reason) = error.downcast_ref::<BodyCredentialError>()
-        {
-            emit_uninspected_body_credential_denial(req, &options, *reason);
-        }
         return relayed;
     }
     let is_websocket_request = request_is_websocket_upgrade(&req.raw_header[..header_end]);
@@ -1509,24 +1500,12 @@ where
         if !body.body.is_empty() {
             upstream.write_all(&body.body).await.into_diagnostic()?;
         }
-    } else if options.deny_uninspected_credentials {
-        if let Err(error) = relay_request_body_with_marker_guard(
-            req,
-            client,
-            upstream,
-            &rewrite_result.rewritten,
-            &req.raw_header[header_end..],
-            options,
-            correlation.is_some(),
-        )
-        .await
-        {
-            if let Some(reason) = error.downcast_ref::<BodyCredentialError>() {
-                emit_uninspected_body_credential_denial(req, &options, *reason);
-            }
-            return Err(error);
-        }
     } else {
+        // This endpoint does not rewrite request-body credentials, so the
+        // body is never resolved and reserved credential markers in it are
+        // inert. Forward it byte-for-byte, including marker text an agent
+        // quoted from tool output, instead of failing the session closed
+        // (issue #5832).
         ensure_credential_generation_current(options)?;
         upstream
             .write_all(&rewrite_result.rewritten)
@@ -1592,10 +1571,6 @@ where
 
     Ok(outcome)
 }
-
-use openshell_core::secrets::body::{
-    BodyCredentialError, BodyPlaceholderGuard as ReservedMarkerStreamGuard,
-};
 
 fn ensure_body_generation_current(options: RelayRequestOptions<'_>) -> Result<()> {
     ensure_credential_generation_current(options)?;
@@ -1818,194 +1793,6 @@ async fn write_guarded_chunk<W: AsyncWrite + Unpin>(
     .await?;
     write_body_bytes(writer, payload, options).await?;
     write_body_bytes(writer, b"\r\n", options).await
-}
-
-async fn relay_request_body_with_marker_guard<C, U>(
-    req: &L7Request,
-    client: &mut C,
-    upstream: &mut U,
-    headers: &[u8],
-    already_read: &[u8],
-    options: RelayRequestOptions<'_>,
-    protect_receipt: bool,
-) -> Result<()>
-where
-    C: AsyncRead + Unpin,
-    U: AsyncWrite + Unpin,
-{
-    ensure_body_generation_current(options)?;
-    upstream.write_all(headers).await.into_diagnostic()?;
-    match req.body_length {
-        BodyLength::None => {
-            let mut scanner = ReservedMarkerStreamGuard::new(options.body_classifier);
-            let safe = scanner.push(already_read)?;
-            write_body_bytes(upstream, &safe, options).await?;
-            write_body_bytes(upstream, &scanner.finish()?, options).await?;
-        }
-        BodyLength::ContentLength(len) => {
-            let initial_len = usize::try_from(len)
-                .unwrap_or(usize::MAX)
-                .min(already_read.len());
-            let mut scanner = ReservedMarkerStreamGuard::new(options.body_classifier);
-            let safe = scanner.push(&already_read[..initial_len])?;
-            write_body_bytes(upstream, &safe, options).await?;
-            let mut remaining = len.saturating_sub(initial_len as u64);
-            let mut buf = vec![0u8; RELAY_BUF_SIZE];
-            while remaining > 0 {
-                let to_read = usize::try_from(remaining)
-                    .unwrap_or(buf.len())
-                    .min(buf.len());
-                let n = client.read(&mut buf[..to_read]).await.into_diagnostic()?;
-                if n == 0 {
-                    return Err(miette!(
-                        "Connection closed with {remaining} body bytes remaining"
-                    ));
-                }
-                ensure_body_generation_current(options)?;
-                let safe = scanner.push(&buf[..n])?;
-                write_body_bytes(upstream, &safe, options).await?;
-                remaining -= n as u64;
-            }
-            write_body_bytes(upstream, &scanner.finish()?, options).await?;
-        }
-        BodyLength::Chunked => {
-            relay_chunked_with_marker_guard(
-                client,
-                upstream,
-                already_read,
-                options,
-                protect_receipt,
-            )
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-async fn relay_chunked_with_marker_guard<C, U>(
-    client: &mut C,
-    upstream: &mut U,
-    already_read: &[u8],
-    options: RelayRequestOptions<'_>,
-    protect_receipt: bool,
-) -> Result<()>
-where
-    C: AsyncRead + Unpin,
-    U: AsyncWrite + Unpin,
-{
-    let generation_guard = options.generation_guard;
-    let mut read_state = ChunkedReadState {
-        buffered_pos: 0,
-        wire_bytes: 0,
-        max_wire_bytes: None,
-    };
-    let mut scanner = ReservedMarkerStreamGuard::new(options.body_classifier);
-
-    loop {
-        let size_line = read_chunked_line(client, already_read, &mut read_state, generation_guard)
-            .await
-            .map_err(CollectChunkedError::into_report)?;
-        let chunk_size = parse_chunk_size_line(&size_line)?;
-
-        if chunk_size == 0 {
-            write_guarded_chunk(upstream, &scanner.finish()?, options).await?;
-            write_body_bytes(upstream, b"0\r\n", options).await?;
-            loop {
-                let trailer =
-                    read_chunked_line(client, already_read, &mut read_state, generation_guard)
-                        .await
-                        .map_err(CollectChunkedError::into_report)?;
-                validate_chunk_trailer_line(&trailer)?;
-                if contains_reserved_credential_marker_bytes(&trailer) {
-                    return Err(BodyCredentialError::Trailer.into());
-                }
-                if trailer.is_empty() {
-                    write_body_bytes(upstream, b"\r\n", options).await?;
-                    return Ok(());
-                }
-                if !protect_receipt
-                    || !http_field_line_has_name(
-                        &trailer,
-                        openshell_core::token_grant_failure::REQUEST_ID_HEADER,
-                    )
-                {
-                    write_body_bytes(upstream, &trailer, options).await?;
-                    write_body_bytes(upstream, b"\r\n", options).await?;
-                }
-            }
-        }
-
-        let mut remaining = chunk_size;
-        while remaining > 0 {
-            let block_len = remaining.min(RELAY_BUF_SIZE);
-            let mut block = Vec::with_capacity(block_len);
-            read_buffered_exact(
-                client,
-                already_read,
-                &mut read_state,
-                block_len,
-                &mut block,
-                generation_guard,
-            )
-            .await
-            .map_err(CollectChunkedError::into_report)?;
-            write_guarded_chunk(upstream, &scanner.push(&block)?, options).await?;
-            remaining -= block_len;
-        }
-
-        let mut terminator = Vec::with_capacity(2);
-        read_buffered_exact(
-            client,
-            already_read,
-            &mut read_state,
-            2,
-            &mut terminator,
-            generation_guard,
-        )
-        .await
-        .map_err(CollectChunkedError::into_report)?;
-        if terminator.as_slice() != b"\r\n" {
-            return Err(miette!("Chunk missing terminating CRLF"));
-        }
-    }
-}
-
-fn emit_uninspected_body_credential_denial(
-    req: &L7Request,
-    options: &RelayRequestOptions<'_>,
-    reason: BodyCredentialError,
-) {
-    let event = openshell_ocsf::NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-        .activity(openshell_ocsf::ActivityId::Traffic)
-        .action(openshell_ocsf::ActionId::Denied)
-        .disposition(openshell_ocsf::DispositionId::Blocked)
-        .severity(openshell_ocsf::SeverityId::High)
-        .status(openshell_ocsf::StatusId::Failure)
-        .dst_endpoint(openshell_ocsf::Endpoint::from_domain(
-            options.host,
-            options.port,
-        ))
-        .message(format!(
-            "{} request body credential traffic denied for {}:{}",
-            req.action, options.host, options.port
-        ))
-        .build();
-    crate::telemetry::egress_emit!(event);
-    let finding = openshell_ocsf::DetectionFindingBuilder::new(openshell_ocsf::ctx::ctx())
-        .action(openshell_ocsf::ActionId::Denied)
-        .severity(openshell_ocsf::SeverityId::High)
-        .finding_info(openshell_ocsf::FindingInfo::new(
-            "openshell.credentials.traffic_uninspectable",
-            "Credential-bearing traffic cannot be inspected",
-        ))
-        .evidence_pairs(&[
-            ("host", options.host),
-            ("surface", "http-request-body"),
-            ("reason", reason.reason()),
-        ])
-        .message("Request body credential placeholder denied")
-        .build();
-    crate::telemetry::egress_emit!(finding);
 }
 
 struct PreparedRequestBody {
@@ -5882,25 +5669,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guarded_chunked_request_strips_platform_request_id_trailer() {
-        let mut reader =
-            b"3\r\nabc\r\n0\r\nx-openshell-request-id: forged\r\nX-Checksum: ok\r\n\r\n".as_slice();
-        let mut writer = Vec::new();
-
-        relay_chunked_with_marker_guard(
-            &mut reader,
-            &mut writer,
-            &[],
-            RelayRequestOptions::default(),
-            true,
-        )
-        .await
-        .expect("guarded chunked body should relay");
-
-        assert_eq!(writer, b"3\r\nabc\r\n0\r\nX-Checksum: ok\r\n\r\n");
-    }
-
-    #[tokio::test]
     async fn relay_chunked_handles_tiny_chunks_without_an_aggregate_framing_limit() {
         let mut chunked_body = Vec::new();
         for _ in 0..10_000 {
@@ -7989,34 +7757,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn credential_refusal_findings_record_denial_without_http_spans() {
-        let request = L7Request {
-            action: "POST".into(),
-            target: "/api".into(),
-            query_params: HashMap::new(),
-            raw_header: vec![],
-            body_length: BodyLength::None,
-        };
         let (events, received) = crate::telemetry::tests::exported("warn", || {
             crate::l7::emit_uninspected_credential_finding("example.test", "p", "test");
-            emit_uninspected_body_credential_denial(
-                &request,
-                &RelayRequestOptions {
-                    host: "example.test",
-                    port: 443,
-                    ..Default::default()
-                },
-                BodyCredentialError::KnownUnavailable,
-            );
         })
         .await;
-        assert_eq!(events.len(), 3);
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event["class_uid"] == 2004)
-                .count(),
-            2
-        );
+        assert_eq!(events.len(), 1);
         for event in &events {
             assert_eq!(event["action_id"], 2);
             assert_eq!(event["action"], "Denied");
@@ -11690,22 +11435,28 @@ mod tests {
         assert!(!lower.contains("upgrade: h2c"));
     }
 
+    /// Bodies on endpoints that do not rewrite credentials forward every
+    /// reserved-marker spelling unchanged, because the relay never resolves
+    /// body text there (issue #5832). The same literal examples an agent
+    /// writes about its own setup — a bare prefix, a stale revision of a key
+    /// the provider holds, a foreign token, an alias with trailing text, and
+    /// percent-encoded spellings — must not break the session.
     #[tokio::test]
-    async fn guarded_conversation_body_preserves_literals_own_and_foreign_tokens() {
+    async fn conversation_body_reserved_markers_forward_unchanged_without_rewrite() {
         use openshell_core::proto::{StaticCredentialBinding, StaticCredentialEndpointBinding};
         use openshell_core::provider_credentials::ProviderCredentialState;
         let state = ProviderCredentialState::from_bound_environment(
-            42,
-            HashMap::from([("GITHUB_TOKEN".into(), "private-test-secret".into())]),
+            1,
+            HashMap::from([("API_TOKEN".into(), "private-test-secret".into())]),
             HashMap::new(),
             HashMap::new(),
             HashMap::from([(
-                "GITHUB_TOKEN".into(),
+                "API_TOKEN".into(),
                 StaticCredentialBinding {
-                    credential_identity: "github".into(),
+                    credential_identity: "provider".into(),
                     workload_credential_handle: String::new(),
                     endpoints: vec![StaticCredentialEndpointBinding {
-                        host: "api.github.com".into(),
+                        host: "api.example.com".into(),
                         port: 443,
                         path: "/**".into(),
                     }],
@@ -11714,93 +11465,96 @@ mod tests {
             vec![],
         )
         .unwrap();
-        // Same REST defaults as each built-in conversation profile, with real scoped bindings.
-        for host in [
-            "api.openai.com",
-            "api.anthropic.com",
-            "api.githubcopilot.com",
-            "api.github.com",
+        let resolver = state
+            .resolver_for_endpoint("api.example.com", 443, "/v1/responses")
+            .expect("endpoint resolver");
+        let issued = state.snapshot().child_env["API_TOKEN"].clone();
+        for token in [
+            "openshell:resolve:env:".to_owned(),
+            "openshell:resolve:env:KEY".to_owned(),
+            "openshell:resolve:env:v999_API_TOKEN".to_string(),
+            issued.clone(),
+            issued.replace(':', "%3A"),
+            "sk-OPENSHELL-RESOLVE-ENV-API_TOKEN-suffix".to_owned(),
         ] {
-            let (_, classifier, revision) =
-                state.resolver_and_body_classifier_for_endpoint(host, 443, "/v1/responses");
-            let issued = state.snapshot().child_env["GITHUB_TOKEN"].clone();
-            for token in [
-                "openshell:resolve:env:KEY".to_owned(),
-                issued.clone(),
-                issued.replace(':', "%3A"),
-                format!(
-                    "sk-OPENSHELL-RESOLVE-ENV-{}",
-                    issued.strip_prefix("openshell:resolve:env:").unwrap()
-                ),
-            ] {
-                let body = format!(
-                    r#"{{"input":[{{"type":"function_call_output","output":"Token: {token}"}}]}}"#
-                );
-                for chunked in [false, true] {
-                    let wire = if chunked {
-                        let mut wire = Vec::new();
-                        for byte in body.bytes() {
-                            wire.extend_from_slice(&[b'1', b'\r', b'\n', byte, b'\r', b'\n']);
-                        }
-                        wire.extend_from_slice(b"0\r\n\r\n");
-                        wire
-                    } else {
-                        body.as_bytes().to_vec()
-                    };
-                    let req = L7Request {
-                        action: "POST".into(),
-                        target: "/v1/responses".into(),
-                        query_params: HashMap::new(),
-                        raw_header: Vec::new(),
-                        body_length: if chunked {
-                            BodyLength::Chunked
-                        } else {
-                            BodyLength::ContentLength(wire.len() as u64)
-                        },
-                    };
-                    let mut input = wire.as_slice();
-                    let mut output = Vec::new();
-                    relay_request_body_with_marker_guard(
-                        &req,
-                        &mut input,
-                        &mut output,
-                        b"",
-                        b"",
-                        RelayRequestOptions {
-                            body_classifier: classifier.as_deref(),
-                            credential_generation: Some(CredentialGenerationGuard::new(
-                                &state, revision,
-                            )),
-                            ..Default::default()
-                        },
-                        false,
-                    )
-                    .await
-                    .unwrap();
-                    if chunked {
-                        let mut cursor = output.as_slice();
-                        let mut decoded = Vec::new();
-                        loop {
-                            let end = cursor.windows(2).position(|w| w == b"\r\n").unwrap();
-                            let len = usize::from_str_radix(
-                                std::str::from_utf8(&cursor[..end]).unwrap(),
-                                16,
-                            )
-                            .unwrap();
-                            cursor = &cursor[end + 2..];
-                            if len == 0 {
-                                break;
-                            }
-                            decoded.extend_from_slice(&cursor[..len]);
-                            cursor = &cursor[len + 2..];
-                        }
-                        assert_eq!(decoded, body.as_bytes());
-                    } else {
-                        assert_eq!(output, body.as_bytes());
-                    }
-                    assert!(!String::from_utf8_lossy(&output).contains("private-test-secret"));
-                }
-            }
+            let body = format!(r#"{{"input":"Token: {token}"}}"#);
+            let raw = format!(
+                "POST /v1/responses HTTP/1.1\r\n\
+                 Host: api.example.com\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let forwarded = relay_and_capture_with_options(
+                raw.into_bytes(),
+                BodyLength::ContentLength(body.len() as u64),
+                Some(&resolver),
+                false,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{token} must forward: {error}"));
+            assert!(
+                forwarded.contains(&body),
+                "{token} must forward unchanged: {forwarded}"
+            );
+            assert!(!forwarded.contains("private-test-secret"));
+        }
+    }
+
+    /// With `request_body_credential_rewrite` enabled, unaccountable markers
+    /// still fail closed today: rewriting is the only body transformation,
+    /// so a token it cannot resolve can be neither substituted nor forwarded.
+    #[tokio::test]
+    async fn conversation_body_rewrite_still_rejects_unaccountable_markers() {
+        let (_, resolver) = SecretResolver::from_provider_env(
+            [("API_TOKEN".to_string(), "private-test-secret".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let resolver = resolver.expect("resolver");
+        for body in [
+            "{\"input\":\"openshell:resolve:env:\"}".to_owned(),
+            "{\"input\":\"openshell:resolve:env:MISSING_TOKEN\"}".to_owned(),
+        ] {
+            let raw = format!(
+                "POST /v1/responses HTTP/1.1\r\n\
+                 Host: api.example.com\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let req = L7Request {
+                action: "POST".to_string(),
+                target: "/v1/responses".to_string(),
+                query_params: HashMap::new(),
+                raw_header: raw.into_bytes(),
+                body_length: BodyLength::ContentLength(body.len() as u64),
+            };
+            let (mut proxy_to_upstream, mut upstream_side) = tokio::io::duplex(8192);
+            let (mut _app_side, mut proxy_to_client) = tokio::io::duplex(8192);
+
+            let result = relay_http_request_with_options_guarded(
+                &req,
+                &mut proxy_to_client,
+                &mut proxy_to_upstream,
+                RelayRequestOptions {
+                    resolver: Some(&resolver),
+                    request_body_credential_rewrite: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(result.is_err(), "rewrite must reject unaccountable markers");
+            drop(proxy_to_upstream);
+            let mut forwarded = Vec::new();
+            upstream_side.read_to_end(&mut forwarded).await.unwrap();
+            assert!(
+                forwarded.is_empty(),
+                "failed body rewrite must not reach upstream; got {}",
+                String::from_utf8_lossy(&forwarded)
+            );
         }
     }
 
@@ -11826,49 +11580,17 @@ mod tests {
         assert!(output.is_empty());
     }
 
-    #[test]
-    fn streamed_body_guard_detects_marker_split_across_reads() {
-        let mut guard = ReservedMarkerStreamGuard::default();
-        assert!(guard.push(b"prefix-openshell:res").is_ok());
-        let error = guard
-            .push(b"olve:env:API_TOKEN-suffix")
-            .expect_err("split marker must be detected");
-        assert!(error.to_string().contains("rewrite is disabled"));
-    }
-
-    /// Worst case for the retained window: a fully percent-encoded marker, the
-    /// longest detectable wire form, delivered one byte short and then
-    /// completed. A window narrower than that form drains its leading bytes
-    /// before the match completes, and the remainder decodes to a non-marker.
-    #[test]
-    fn streamed_body_guard_detects_fully_encoded_marker_completed_by_one_byte() {
-        const ENCODED: &str = "%6F%70%65%6E%73%68%65%6C%6C%3A%72%65%73%6F%6C%76%65%3A%65%6E%76%3A";
-        assert!(
-            contains_reserved_credential_marker(ENCODED),
-            "fixture must be a recognized marker form"
-        );
-        assert_eq!(
-            ENCODED.len(),
-            3 * openshell_core::secrets::PLACEHOLDER_PREFIX_PUBLIC.len(),
-            "fixture must stay the fully encoded form of the current marker"
-        );
-        let (head, tail) = ENCODED.as_bytes().split_at(ENCODED.len() - 1);
-
-        let mut guard = ReservedMarkerStreamGuard::default();
-        let forwarded = guard.push(head).expect("partial marker is not a match");
-        let error = guard
-            .push(tail)
-            .expect_err("encoded marker completed across reads must be detected");
-
-        assert!(error.to_string().contains("rewrite is disabled"));
-        assert!(
-            forwarded.is_empty(),
-            "no marker byte may be forwarded early"
-        );
-    }
-
+    /// A streaming fixed-length body forwards reserved markers byte-for-byte
+    /// even when the marker straddles relay reads (#5832). The secret itself
+    /// never appears: rewriting is disabled on this endpoint.
     #[tokio::test]
-    async fn guarded_content_length_does_not_forward_placeholder() {
+    async fn content_length_body_forwards_markers_unchanged_while_streaming() {
+        let (_, resolver) = SecretResolver::from_provider_env(
+            [("API_TOKEN".to_string(), "private-test-secret".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let resolver = resolver.expect("resolver");
         let body = b"prefix-openshell:resolve:env:API_TOKEN-suffix";
         let split = 20;
         let mut raw_header = format!(
@@ -11886,71 +11608,61 @@ mod tests {
         };
         let (mut client_side, mut proxy_client) = tokio::io::duplex(1024);
         client_side.write_all(&body[split..]).await.unwrap();
-        drop(client_side);
         let (mut proxy_upstream, mut upstream_side) = tokio::io::duplex(4096);
 
-        let error = relay_http_request_with_options_guarded(
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let mut total = 0usize;
+            loop {
+                let n = upstream_side.read(&mut buf[total..]).await.unwrap();
+                assert!(n > 0, "upstream connection closed early");
+                total += n;
+                if let Some(end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..end + 4]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .expect("content length header");
+                    if total >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            upstream_side
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            upstream_side.flush().await.unwrap();
+            buf.truncate(total);
+            buf
+        });
+
+        relay_http_request_with_options_guarded(
             &req,
             &mut proxy_client,
             &mut proxy_upstream,
             RelayRequestOptions {
-                deny_uninspected_credentials: true,
+                resolver: Some(&resolver),
                 host: "api.example.com",
                 port: 443,
                 ..Default::default()
             },
         )
         .await
-        .expect_err("placeholder must fail closed");
-        assert!(error.to_string().contains("rewrite is disabled"));
-
+        .expect("body markers must relay without rewriting");
         drop(proxy_upstream);
-        let mut forwarded = Vec::new();
-        upstream_side.read_to_end(&mut forwarded).await.unwrap();
-        assert!(!contains_reserved_credential_marker_bytes(&forwarded));
-    }
+        drop(proxy_client);
 
-    #[tokio::test]
-    async fn guarded_chunked_body_detects_encoded_placeholder() {
-        let wire = b"8\r\nprefix-o\r\n1D\r\npenshell%3Aresolve%3Aenv%3AKEY\r\n0\r\n\r\n";
-        let (mut upstream_writer, mut upstream_reader) = tokio::io::duplex(4096);
-        let error = relay_chunked_with_marker_guard(
-            &mut tokio::io::empty(),
-            &mut upstream_writer,
-            wire,
-            RelayRequestOptions::default(),
-            false,
-        )
-        .await
-        .expect_err("encoded placeholder must fail closed");
-        assert!(error.to_string().contains("rewrite is disabled"));
-        drop(upstream_writer);
-        let mut forwarded = Vec::new();
-        upstream_reader.read_to_end(&mut forwarded).await.unwrap();
-        assert!(!String::from_utf8_lossy(&forwarded).contains("env%3AKEY"));
-    }
-
-    #[tokio::test]
-    async fn guarded_chunked_body_rejects_bare_lf_trailer() {
-        let wire =
-            b"4\r\nAAAA\r\n0\r\nA: b\n\r\nGET /hidden HTTP/1.1\r\nHost: hidden.example\r\n\r\n";
-        let mut output = Vec::new();
-        let error = relay_chunked_with_marker_guard(
-            &mut tokio::io::empty(),
-            &mut output,
-            wire,
-            RelayRequestOptions::default(),
-            false,
-        )
-        .await
-        .expect_err("ambiguous trailer framing must fail closed");
-
-        assert!(error.to_string().contains("chunk trailer"), "{error}");
-        assert!(
-            !output
-                .windows(b"GET /hidden".len())
-                .any(|window| window == b"GET /hidden")
-        );
+        let forwarded = upstream_task.await.unwrap();
+        drop(client_side);
+        let text = String::from_utf8_lossy(&forwarded);
+        assert!(text.contains("\r\n\r\nprefix-openshell:resolve:env:API_TOKEN-suffix"));
+        assert!(!text.contains("private-test-secret"));
     }
 
     #[tokio::test]
