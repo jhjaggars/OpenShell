@@ -39,12 +39,30 @@ Upstream: ai-openshell/openshell. User fork: jhjaggars/OpenShell (origin).
 - Supersedes #5715 once #6437 lands (per its own description).
 
 ## PR 5715 — feat(driver-kubernetes): KubeVirt runtime mode
-- Branch `kubevirt-compute-driver`, base `main`. Superseded by #6464 (per #6464's
-  description), but the user chose to KEEP and FIX it (decision set t0fa95fdc65).
-- DO NOT change it yet: coordinator will send details once the user confirms
-  one more thing. Expected work once cleared: DCO signoff rewrite on
-  823201231, 9262eebfe, 6629c8b34, 81af359e3, and a rebase (target TBD —
-  main or Drew's branch, ask/wait for coordinator's details).
+- Branch `kubevirt-compute-driver`, base `main`. KEPT per user decision
+  (set t0fa95fdc65); fixed 2026-12-21.
+- Rebased all 30 commits (2 merge commits flattened → 29 + 1 repair commit)
+  onto main `cc422a58b` (was 128 behind, CONFLICTING). Head now `d47362f8d`.
+- DCO: Signed-off-by added to all commits (the 4 named + 1 merge-carried);
+  DCO check now passes.
+- Rebase repair commit `d47362f8d` details: six crates the branch never
+  touches taken verbatim from main (dropping untrusted-guest debris);
+  driver adapted to main's evolved APIs (NetworkBroker protected_ports,
+  BoundaryConfig.protected_ports, SupervisorAuthBundle.metrics,
+  SharedSupervisorConfig fields, coordinator launch() split,
+  owner-reference kind param); Box::pin on KubeVirt start future;
+  descriptor_matches_config skips boundary_id when config pins none
+  (ported from #6464's fix — #5715 had this test latently failing because
+  fork CI never ran Branch Checks).
+- Local gates: workspace check/clippy/fmt clean, cargo test --workspace
+  11285 passed, mise run helm:test passed. NOTE: an intermittent rustc
+  1.95 ICE (incremental fingerprints, correlation_dispatch_tests) —
+  CARGO_INCREMENTAL=0 works around it; not a code issue.
+- Still a draft per instruction. Base is MAIN: as the pre-profiles
+  fallback it must merge against main if Drew's #6437 stalls; #6464
+  tracks the profiles API. Fork CI: Branch Checks/Helm Lint await
+  maintainer approval (structural).
+- If maintaining both long-term: shared fixes should flow #5715 → #6464.
 
 ## Drew's API (PR #6437)
 - `feat/k8s-scheduler-runtimes/drew`, open, non-draft, itself CONFLICTING
