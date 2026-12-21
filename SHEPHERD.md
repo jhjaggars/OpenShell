@@ -2,7 +2,8 @@
 
 Upstream: ai-openshell/openshell. User fork: jhjaggars/OpenShell (origin).
 
-## PR 6516 — fix(network): forward reserved body markers (draft)
+## PR 6516 — fix(network): forward reserved body markers
+- READY FOR REVIEW since 2026-12-21 (user approved via decision set t0fa95fdc65).
 - Branch `fix/5832-forward-reserved-markers`, base `main`.
 - 2026-12-21: rebased the 2 commits onto main `cc422a58b` (was 67 behind,
   no conflicts), force-pushed with lease. Head now `4fbd0b9df`.
@@ -37,11 +38,13 @@ Upstream: ai-openshell/openshell. User fork: jhjaggars/OpenShell (origin).
 - Updated PR body's stale base-head note (f10fca7ee8 -> 1b21b4e37).
 - Supersedes #5715 once #6437 lands (per its own description).
 
-## PR 5715 — feat(driver-kubernetes): KubeVirt runtime mode (draft)
-- Branch `kubevirt-compute-driver`, base `main`. Superseded by #6464.
-- Conflicting with main; DCO ACTION_REQUIRED (4 commits lack Signed-off-by:
-  823201231, 9262eebfe, 6629c8b34, 81af359e3).
-- Decision filed this pass: close it, or keep maintaining (DCO fix + rebase).
+## PR 5715 — feat(driver-kubernetes): KubeVirt runtime mode
+- Branch `kubevirt-compute-driver`, base `main`. Superseded by #6464 (per #6464's
+  description), but the user chose to KEEP and FIX it (decision set t0fa95fdc65).
+- DO NOT change it yet: coordinator will send details once the user confirms
+  one more thing. Expected work once cleared: DCO signoff rewrite on
+  823201231, 9262eebfe, 6629c8b34, 81af359e3, and a rebase (target TBD —
+  main or Drew's branch, ask/wait for coordinator's details).
 
 ## Drew's API (PR #6437)
 - `feat/k8s-scheduler-runtimes/drew`, open, non-draft, itself CONFLICTING
