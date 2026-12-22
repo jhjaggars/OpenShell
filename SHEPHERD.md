@@ -4,6 +4,14 @@ Upstream: ai-openshell/openshell. User fork: jhjaggars/OpenShell (origin).
 
 ## PR 6516 — fix(network): forward reserved body markers
 - READY FOR REVIEW since 2026-12-21 (user approved via decision set t0fa95fdc65).
+- 2026-12-22: reviewer gmenher's asks (3 tests + stale comment) answered in
+  commit c801f5a41, pushed as a NORMAL fast-forward on top of 4fbd0b9df.
+  RULES from coordinator: no rebase and no force-push for this PR without
+  explicit OK (it merges cleanly; history must stay reviewer-visible);
+  do not request GPG unlock on my own — the coordinator times it.
+- Reviewer reply on HOLD for the user's answer (decision t43f364b919).
+- CI: DCO/Issue Acceptance/Frozen Paths pass; Branch Checks/Helm Lint
+  await maintainer approval (structural for fork PRs).
 - Branch `fix/5832-forward-reserved-markers`, base `main`.
 - 2026-12-21: rebased the 2 commits onto main `cc422a58b` (was 67 behind,
   no conflicts), force-pushed with lease. Head now `4fbd0b9df`.
