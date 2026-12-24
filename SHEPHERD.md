@@ -2,6 +2,19 @@
 
 Upstream: ai-openshell/openshell. User fork: jhjaggars/OpenShell (origin).
 
+## PR 6887 — fix(network): forward WebSocket marker text (READY FOR REVIEW)
+- https://github.com/ai-openshell/openshell/pull/6887, opened 2026-12-23
+  from new fork branch fix/websocket-marker-forwarding (worktree
+  ~/.worktrees/OpenShell/fix-websocket-marker-forwarding). One commit
+  47929ee8f on main b6052a176. Keyed on an explicit credential_rewrite
+  flag (NOT on resolver absence): rewriting-off forwards marker text;
+  rewriting-on revoked/detached keeps closing as on main. Binary-frame
+  denial untouched. Renamed denial message states the truth now.
+  Tests: 2039 passed; fail-before proofs at both sites on main.
+- Issue #6886 (the WebSocket marker bug) filed 2026-12-23; PR closes it.
+  Acceptance gate FAILS until a maintainer labels #6886 state:accepted.
+- RULE: any reply or code change goes through coordinator-2 first.
+
 ## PR 6516 — fix(network): forward reserved body markers
 - READY FOR REVIEW since 2026-12-21 (user approved via decision set t0fa95fdc65).
 - 2026-12-22: reviewer gmenher's asks (3 tests + stale comment) answered in
@@ -9,7 +22,11 @@ Upstream: ai-openshell/openshell. User fork: jhjaggars/OpenShell (origin).
   RULES from coordinator: no rebase and no force-push for this PR without
   explicit OK (it merges cleanly; history must stay reviewer-visible);
   do not request GPG unlock on my own — the coordinator times it.
-- Reviewer reply on HOLD for the user's answer (decision t43f364b919).
+- Reviewer reply posted 2026-12-23 (comment 7996810139 + inline reply);
+  gmenher APPROVED 0ff2df8fc at 16:07; tidy commit 2d1ff6bb1 pushed
+  2026-12-23 (review-driven tests/nits; no behavior change) with the
+  approved description (links #6886 for the WebSocket gap). Approval is
+  now stale after the push — needs maintainer re-approval to merge.
 - CI: DCO/Issue Acceptance/Frozen Paths pass; Branch Checks/Helm Lint
   await maintainer approval (structural for fork PRs).
 - Branch `fix/5832-forward-reserved-markers`, base `main`.
